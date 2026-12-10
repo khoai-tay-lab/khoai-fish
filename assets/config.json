@@ -1,6 +1,6 @@
 {
   "fps": 30,
-  "total_fish": 60,
+  "total_fish": 75,
   "cursor_flee_radius": 90.0,
   "base_dive_probability": 0.4,
   "desktop_path": "~/Desktop"

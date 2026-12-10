@@ -1,0 +1,115 @@
+use super::types::*;
+pub fn sprite<'a>(f: &Fish, s: &'a Species) -> &'a str {
+    if f.vy.abs() > f.vx.abs() * 1.3 {
+        if f.vy < 0. {
+            &s.sprite_up
+        } else {
+            &s.sprite_down
+        }
+    } else if f.vx < 0. {
+        &s.sprite_left
+    } else {
+        &s.sprite_right
+    }
+}
+pub fn steer(
+    f: &mut Fish,
+    peers: &[Fish],
+    food: &[Food],
+    cursor: (f32, f32),
+    radius: f32,
+    speed: f32,
+    dt: f32,
+) {
+    let (mut ax, mut ay, mut cx, mut cy, mut vx, mut vy, mut n) = (0., 0., 0., 0., 0., 0., 0.);
+    for p in peers
+        .iter()
+        .filter(|p| !p.dormant && p.id != f.id && p.owner_window_id == f.owner_window_id)
+    {
+        let dx = f.screen_x - p.screen_x;
+        let dy = f.screen_y - p.screen_y;
+        let d2 = dx * dx + dy * dy;
+        if d2 < 10000. {
+            cx += p.screen_x;
+            cy += p.screen_y;
+            vx += p.vx;
+            vy += p.vy;
+            n += 1.;
+            if d2 < 900. {
+                ax += dx / d2.max(1.) * 900.;
+                ay += dy / d2.max(1.) * 900.;
+            }
+        }
+    }
+    if n > 0. {
+        ax += (cx / n - f.screen_x) * 0.15 + (vx / n - f.vx) * 0.5;
+        ay += (cy / n - f.screen_y) * 0.15 + (vy / n - f.vy) * 0.5;
+    }
+    let dx = f.screen_x - cursor.0;
+    let dy = f.screen_y - cursor.1;
+    let fleeing = dx * dx + dy * dy < radius * radius;
+    let target = food
+        .iter()
+        .filter(|p| p.owner_window_id == f.owner_window_id)
+        .min_by(|a, b| {
+            ((a.x - f.screen_x).powi(2) + (a.y - f.screen_y).powi(2))
+                .total_cmp(&((b.x - f.screen_x).powi(2) + (b.y - f.screen_y).powi(2)))
+        });
+    if f.state != FishState::Evacuate {
+        f.state = if fleeing {
+            FishState::FleeCursor
+        } else if target.is_some() {
+            FishState::SeekFood
+        } else {
+            FishState::SwimIdle
+        };
+    }
+    if fleeing {
+        ax += if dx.abs() + dy.abs() < 0.1 {
+            speed * 8.
+        } else {
+            dx * 8.
+        };
+        ay += dy * 8.;
+    } else if let Some(p) = target {
+        ax += (p.x - f.screen_x) * 3.;
+        ay += (p.y - f.screen_y) * 3.;
+    }
+    f.vx += ax * dt;
+    f.vy += ay * dt;
+    let length = f.vx.hypot(f.vy).max(0.001);
+    let cap = speed
+        * if f.state == FishState::SwimIdle {
+            1.
+        } else {
+            2.
+        };
+    let desired = length.clamp(speed * 0.4, cap);
+    f.vx = f.vx / length * desired;
+    f.vy = f.vy / length * desired;
+    f.screen_x += f.vx * dt;
+    f.screen_y += f.vy * dt;
+}
+pub fn contain(f: &mut Fish, r: Rect) {
+    // Tank boundaries use screen-space anchors so overlapping pools stay connected.
+    let left = r.x as f32;
+    let right = (r.x + r.w).max(r.x) as f32;
+    let top = r.y as f32;
+    let bottom = (r.y + r.h).max(r.y) as f32;
+    if f.screen_x < left {
+        f.screen_x = left;
+        f.vx = f.vx.abs();
+    }
+    if f.screen_x > right {
+        f.screen_x = right;
+        f.vx = -f.vx.abs();
+    }
+    if f.screen_y < top {
+        f.screen_y = top;
+        f.vy = f.vy.abs();
+    }
+    if f.screen_y > bottom {
+        f.screen_y = bottom;
+        f.vy = -f.vy.abs();
+    }
+}
