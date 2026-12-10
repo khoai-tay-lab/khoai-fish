@@ -25,7 +25,9 @@ pub struct LinuxOverlay {
     root: u32,
     window: u32,
     gc: u32,
-    mask: u32,
+    mask_pixmap: u32,
+    back_pixmap: u32,
+    background_pixel: u32,
     mask_gc: u32,
     font: u32,
     bounds: Rect,
@@ -67,7 +69,9 @@ impl LinuxOverlay {
         }
         let window = conn.generate_id()?;
         let gc = conn.generate_id()?;
-        let mask = conn.generate_id()?;
+        let mask_pixmap = conn.generate_id()?;
+        let back_pixmap = conn.generate_id()?;
+        let background_pixel = screen.black_pixel;
         let mask_gc = conn.generate_id()?;
         let font = conn.generate_id()?;
         conn.open_font(font, b"fixed")?.check()?;
@@ -84,7 +88,7 @@ impl LinuxOverlay {
             0,
             &CreateWindowAux::new()
                 .override_redirect(1)
-                .background_pixel(0)
+                .background_pixel(background_pixel)
                 .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
         )?
         .check()?;
@@ -94,16 +98,30 @@ impl LinuxOverlay {
             &CreateGCAux::new().font(font).graphics_exposures(0),
         )?
         .check()?;
-        conn.create_pixmap(1, mask, root, bounds.w as u16, bounds.h as u16)?
+        conn.create_pixmap(1, mask_pixmap, root, bounds.w as u16, bounds.h as u16)?
             .check()?;
+        conn.create_pixmap(
+            screen.root_depth,
+            back_pixmap,
+            root,
+            bounds.w as u16,
+            bounds.h as u16,
+        )?
+        .check()?;
+        // Newly exposed shape pixels also come from the completed color frame.
+        conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().background_pixmap(back_pixmap),
+        )?
+        .check()?;
         conn.create_gc(
             mask_gc,
-            mask,
+            mask_pixmap,
             &CreateGCAux::new().font(font).foreground(0).background(0),
         )?
         .check()?;
         conn.poly_fill_rectangle(
-            mask,
+            mask_pixmap,
             mask_gc,
             &[Rectangle {
                 x: 0,
@@ -112,7 +130,14 @@ impl LinuxOverlay {
                 height: bounds.h as u16,
             }],
         )?;
-        conn.shape_mask(shape::SO::SET, shape::SK::BOUNDING, window, 0, 0, mask)?;
+        conn.shape_mask(
+            shape::SO::SET,
+            shape::SK::BOUNDING,
+            window,
+            0,
+            0,
+            mask_pixmap,
+        )?;
         conn.map_window(window)?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
         conn.xinput_xi_select_events(
@@ -135,7 +160,9 @@ impl LinuxOverlay {
             root,
             window,
             gc,
-            mask,
+            mask_pixmap,
+            back_pixmap,
+            background_pixel,
             mask_gc,
             font,
             bounds,
@@ -160,23 +187,18 @@ impl LinuxOverlay {
             | channel((rgb >> 8) & 255, self.green_mask)
             | channel(rgb & 255, self.blue_mask)
     }
-    fn draw(&self, x: f32, y: f32, text: &str, color: u32, mask: bool) -> Result<()> {
+    fn draw(&self, x: f32, y: f32, text: &str, color: u32) -> Result<()> {
         if x < 0. || y < 0. || x > i16::MAX as f32 || y > i16::MAX as f32 {
             return Ok(());
         }
-        let (drawable, gc) = if mask {
-            (self.mask, self.mask_gc)
-        } else {
-            (self.window, self.gc)
-        };
-        if !mask {
-            self.conn
-                .change_gc(gc, &ChangeGCAux::new().foreground(self.pixel(color)))?;
-        }
+        self.conn
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(self.pixel(color)))?;
         let mut item = vec![text.len() as u8, 0];
         item.extend_from_slice(text.as_bytes());
         self.conn
-            .poly_text8(drawable, gc, x as i16, y as i16, &item)?;
+            .poly_text8(self.mask_pixmap, self.mask_gc, x as i16, y as i16, &item)?;
+        self.conn
+            .poly_text8(self.back_pixmap, self.gc, x as i16, y as i16, &item)?;
         Ok(())
     }
     pub fn active_path(&self, pools: &[WindowPool]) -> Result<Option<PathBuf>> {
@@ -220,54 +242,73 @@ impl OverlayRenderer for LinuxOverlay {
                     .width(g.width as u32)
                     .height(g.height as u32),
             )?;
-            self.conn.free_pixmap(self.mask)?;
-            self.mask = self.conn.generate_id()?;
+            self.conn.free_pixmap(self.mask_pixmap)?;
+            self.conn.free_pixmap(self.back_pixmap)?;
+            self.mask_pixmap = self.conn.generate_id()?;
+            self.back_pixmap = self.conn.generate_id()?;
             self.conn
-                .create_pixmap(1, self.mask, self.root, g.width, g.height)?;
+                .create_pixmap(1, self.mask_pixmap, self.root, g.width, g.height)?;
+            self.conn
+                .create_pixmap(g.depth, self.back_pixmap, self.root, g.width, g.height)?;
+            self.conn.change_window_attributes(
+                self.window,
+                &ChangeWindowAttributesAux::new().background_pixmap(self.back_pixmap),
+            )?;
         }
+        let frame = [Rectangle {
+            x: 0,
+            y: 0,
+            width: self.bounds.w as u16,
+            height: self.bounds.h as u16,
+        }];
         self.conn
             .change_gc(self.mask_gc, &ChangeGCAux::new().foreground(0))?;
-        self.conn.poly_fill_rectangle(
-            self.mask,
-            self.mask_gc,
-            &[Rectangle {
-                x: 0,
-                y: 0,
-                width: self.bounds.w as u16,
-                height: self.bounds.h as u16,
-            }],
+        self.conn
+            .poly_fill_rectangle(self.mask_pixmap, self.mask_gc, &frame)?;
+        self.conn.change_gc(
+            self.gc,
+            &ChangeGCAux::new().foreground(self.background_pixel),
         )?;
         self.conn
+            .poly_fill_rectangle(self.back_pixmap, self.gc, &frame)?;
+        self.conn
             .change_gc(self.mask_gc, &ChangeGCAux::new().foreground(1))?;
-        // Build the complete glyph mask before exposing any new pixels.
-        for mask in [true, false] {
-            if !mask {
-                self.conn.shape_mask(
-                    shape::SO::SET,
-                    shape::SK::BOUNDING,
-                    self.window,
-                    0,
-                    0,
-                    self.mask,
-                )?;
-                self.conn.shape_mask(
-                    shape::SO::SET,
-                    shape::SK::INPUT,
-                    self.window,
-                    0,
-                    0,
-                    self.mask,
-                )?;
-                self.conn.clear_area(false, self.window, 0, 0, 0, 0)?;
-            }
-            for f in world.fish.iter().filter(|f| !f.dormant) {
-                let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
-                self.draw(f.screen_x, f.screen_y, physics::sprite(f, s), s.color, mask)?;
-            }
-            for (i, p) in world.food.iter().enumerate() {
-                self.draw(p.x, p.y, [".", "o", "*"][i % 3], 0xffffff, mask)?;
-            }
+
+        for f in world.fish.iter().filter(|f| !f.dormant) {
+            let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
+            self.draw(f.screen_x, f.screen_y, physics::sprite(f, s), s.color)?;
         }
+        for (i, p) in world.food.iter().enumerate() {
+            self.draw(p.x, p.y, [".", "o", "*"][i % 3], 0xffffff)?;
+        }
+
+        self.conn.copy_area(
+            self.back_pixmap,
+            self.window,
+            self.gc,
+            0,
+            0,
+            0,
+            0,
+            self.bounds.w as u16,
+            self.bounds.h as u16,
+        )?;
+        self.conn.shape_mask(
+            shape::SO::SET,
+            shape::SK::BOUNDING,
+            self.window,
+            0,
+            0,
+            self.mask_pixmap,
+        )?;
+        self.conn.shape_mask(
+            shape::SO::SET,
+            shape::SK::INPUT,
+            self.window,
+            0,
+            0,
+            self.mask_pixmap,
+        )?;
         self.conn.configure_window(
             self.window,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -379,7 +420,8 @@ impl Drop for LinuxOverlay {
     fn drop(&mut self) {
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.free_gc(self.mask_gc);
-        let _ = self.conn.free_pixmap(self.mask);
+        let _ = self.conn.free_pixmap(self.mask_pixmap);
+        let _ = self.conn.free_pixmap(self.back_pixmap);
         let _ = self.conn.close_font(self.font);
         let _ = self.conn.destroy_window(self.window);
         let _ = self.conn.flush();
