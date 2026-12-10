@@ -1,0 +1,32 @@
+[
+  {
+    "id": 1,
+    "name": "Ca Tre",
+    "sprite_right": "><>",
+    "sprite_left": "<><",
+    "base_speed": 2.4,
+    "active_start_hour": 6,
+    "active_end_hour": 18,
+    "color": 65450
+  },
+  {
+    "id": 2,
+    "name": "Ca Chep",
+    "sprite_right": "<°)))><",
+    "sprite_left": "><(((°>",
+    "base_speed": 1.8,
+    "active_start_hour": 8,
+    "active_end_hour": 22,
+    "color": 16755200
+  },
+  {
+    "id": 3,
+    "name": "Ca Dem",
+    "sprite_right": ">°>",
+    "sprite_left": "<°<",
+    "base_speed": 3.0,
+    "active_start_hour": 20,
+    "active_end_hour": 5,
+    "color": 5623039
+  }
+]
