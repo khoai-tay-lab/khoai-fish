@@ -13,7 +13,7 @@ rand = "0.8"
 [target.'cfg(target_os = "linux")'.dependencies]
 signal-hook = "0.3"
 inotify = { version = "0.9", default-features = false }
-x11rb = { version = "0.13", features = ["shape", "randr", "xinput"] }
+x11rb = { version = "0.13", features = ["shape", "randr", "xinput", "render"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [

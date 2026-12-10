@@ -5,31 +5,73 @@ use notify::{
     EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use std::{
+    collections::HashMap,
     path::Path,
     sync::mpsc::{self, Receiver},
 };
 use x11rb::{
     connection::{Connection, RequestConnection},
     protocol::{
+        render::{self, ConnectionExt as _},
         shape::{self, ConnectionExt as _},
         xinput::{self, ConnectionExt as _},
         xproto::*,
         Event,
     },
     rust_connection::RustConnection,
-    COPY_DEPTH_FROM_PARENT,
 };
+
+struct ShapeFallback {
+    pixmap: u32,
+    gc: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TextBounds {
+    left: i32,
+    right: i32,
+    ascent: i32,
+    descent: i32,
+}
+
+// Clip before converting to X11's signed coordinates and unsigned extents.
+fn input_rectangle(bounds: Rect, x: i64, y: i64, w: i64, h: i64) -> Option<Rectangle> {
+    let right = (x + w).min(i64::from(bounds.w));
+    let bottom = (y + h).min(i64::from(bounds.h));
+    let left = x.max(0);
+    let top = y.max(0);
+    if right <= left || bottom <= top || left > i64::from(i16::MAX) || top > i64::from(i16::MAX) {
+        return None;
+    }
+    Some(Rectangle {
+        x: left as i16,
+        y: top as i16,
+        width: (right - left) as u16,
+        height: (bottom - top) as u16,
+    })
+}
+
+fn drawing_position(bounds: Rect, x: f32, y: f32) -> Option<(i16, i16)> {
+    if !x.is_finite() || !y.is_finite() || bounds.w <= 0 || bounds.h <= 0 {
+        return None;
+    }
+    let max_x = (bounds.w - 1).min(i32::from(i16::MAX)) as f32;
+    let max_y = (bounds.h - 1).min(i32::from(i16::MAX)) as f32;
+    Some((x.clamp(0., max_x) as i16, y.clamp(0., max_y) as i16))
+}
 
 pub struct LinuxOverlay {
     conn: RustConnection,
     root: u32,
     window: u32,
+    colormap: u32,
+    depth: u8,
+    argb: bool,
     gc: u32,
-    mask_pixmap: u32,
+    fallback: Option<ShapeFallback>,
     back_pixmap: u32,
-    background_pixel: u32,
-    mask_gc: u32,
     font: u32,
+    text_bounds: HashMap<String, TextBounds>,
     bounds: Rect,
     client_atom: u32,
     client_list_atom: u32,
@@ -46,7 +88,7 @@ impl LinuxOverlay {
             .extension_information(shape::X11_EXTENSION_NAME)?
             .is_none()
         {
-            return Err("X11 SHAPE extension is required".into());
+            return Err("X11 SHAPE extension is required for click-through input".into());
         }
         let screen = &conn.setup().roots[index];
         let root = screen.root;
@@ -56,27 +98,78 @@ impl LinuxOverlay {
             w: screen.width_in_pixels as i32,
             h: screen.height_in_pixels as i32,
         };
-        let visual = screen
+        // Depth alone does not imply alpha. Confirm the visual's Render format.
+        let formats = if conn
+            .extension_information(render::X11_EXTENSION_NAME)?
+            .is_some()
+        {
+            Some(conn.render_query_pict_formats()?.reply()?)
+        } else {
+            None
+        };
+        let argb_visual = screen
             .allowed_depths
             .iter()
+            .filter(|d| d.depth == 32)
             .flat_map(|d| &d.visuals)
-            .find(|v| v.visual_id == screen.root_visual)
-            .ok_or("Missing root visual")?;
+            .find(|v| {
+                v.class == VisualClass::TRUE_COLOR
+                    && v.red_mask == 0x00ff0000
+                    && v.green_mask == 0x0000ff00
+                    && v.blue_mask == 0x000000ff
+                    && formats.as_ref().is_some_and(|formats| {
+                        formats
+                            .screens
+                            .get(index)
+                            .into_iter()
+                            .flat_map(|s| &s.depths)
+                            .flat_map(|d| &d.visuals)
+                            .any(|pv| {
+                                pv.visual == v.visual_id
+                                    && formats.formats.iter().any(|f| {
+                                        f.id == pv.format
+                                            && f.depth == 32
+                                            && f.type_ == render::PictType::DIRECT
+                                            && f.direct.alpha_shift == 24
+                                            && f.direct.alpha_mask == 255
+                                    })
+                            })
+                    })
+            });
+        let argb = argb_visual.is_some();
+        let visual = argb_visual
+            .or_else(|| {
+                screen
+                    .allowed_depths
+                    .iter()
+                    .flat_map(|d| &d.visuals)
+                    .find(|v| {
+                        v.visual_id == screen.root_visual && v.class == VisualClass::TRUE_COLOR
+                    })
+            })
+            .ok_or("A TrueColor X11 visual is required")?;
+        let depth = if argb { 32 } else { screen.root_depth };
+        if argb {
+            let selection = conn
+                .intern_atom(false, format!("_NET_WM_CM_S{index}").as_bytes())?
+                .reply()?
+                .atom;
+            if conn.get_selection_owner(selection)?.reply()?.owner == x11rb::NONE {
+                return Err("ARGB overlay requires a running X11 compositing manager".into());
+            }
+        }
         let (red_mask, green_mask, blue_mask) =
             (visual.red_mask, visual.green_mask, visual.blue_mask);
-        if red_mask == 0 {
-            return Err("A TrueColor X11 visual is required".into());
-        }
         let window = conn.generate_id()?;
+        let colormap = conn.generate_id()?;
         let gc = conn.generate_id()?;
-        let mask_pixmap = conn.generate_id()?;
         let back_pixmap = conn.generate_id()?;
-        let background_pixel = screen.black_pixel;
-        let mask_gc = conn.generate_id()?;
         let font = conn.generate_id()?;
+        conn.create_colormap(ColormapAlloc::NONE, colormap, root, visual.visual_id)?
+            .check()?;
         conn.open_font(font, b"fixed")?.check()?;
         conn.create_window(
-            COPY_DEPTH_FROM_PARENT,
+            depth,
             window,
             root,
             0,
@@ -85,58 +178,66 @@ impl LinuxOverlay {
             bounds.h as u16,
             0,
             WindowClass::INPUT_OUTPUT,
-            0,
+            visual.visual_id,
             &CreateWindowAux::new()
                 .override_redirect(1)
-                .background_pixel(background_pixel)
+                .border_pixel(0)
+                .background_pixel(0)
+                .colormap(colormap)
                 .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
         )?
         .check()?;
         conn.create_gc(
             gc,
             window,
-            &CreateGCAux::new().font(font).graphics_exposures(0),
+            &CreateGCAux::new()
+                .font(font)
+                .foreground(0)
+                .graphics_exposures(0),
         )?
         .check()?;
-        conn.create_pixmap(1, mask_pixmap, root, bounds.w as u16, bounds.h as u16)?
+        conn.create_pixmap(depth, back_pixmap, window, bounds.w as u16, bounds.h as u16)?
             .check()?;
-        conn.create_pixmap(
-            screen.root_depth,
-            back_pixmap,
-            root,
-            bounds.w as u16,
-            bounds.h as u16,
-        )?
-        .check()?;
-        // Newly exposed shape pixels also come from the completed color frame.
-        conn.change_window_attributes(
-            window,
-            &ChangeWindowAttributesAux::new().background_pixmap(back_pixmap),
-        )?
-        .check()?;
-        conn.create_gc(
-            mask_gc,
-            mask_pixmap,
-            &CreateGCAux::new().font(font).foreground(0).background(0),
-        )?
-        .check()?;
-        conn.poly_fill_rectangle(
-            mask_pixmap,
-            mask_gc,
-            &[Rectangle {
-                x: 0,
-                y: 0,
-                width: bounds.w as u16,
-                height: bounds.h as u16,
-            }],
-        )?;
-        conn.shape_mask(
+        let frame = [Rectangle {
+            x: 0,
+            y: 0,
+            width: bounds.w as u16,
+            height: bounds.h as u16,
+        }];
+        conn.poly_fill_rectangle(back_pixmap, gc, &frame)?;
+        let fallback = if !argb {
+            let pixmap = conn.generate_id()?;
+            let mask_gc = conn.generate_id()?;
+            conn.create_pixmap(1, pixmap, root, bounds.w as u16, bounds.h as u16)?
+                .check()?;
+            conn.create_gc(
+                mask_gc,
+                pixmap,
+                &CreateGCAux::new().font(font).foreground(0).background(0),
+            )?
+            .check()?;
+            conn.poly_fill_rectangle(pixmap, mask_gc, &frame)?;
+            conn.shape_mask(shape::SO::SET, shape::SK::BOUNDING, window, 0, 0, pixmap)?;
+            // Supply pixels newly exposed by a fallback shape change.
+            conn.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().background_pixmap(back_pixmap),
+            )?;
+            Some(ShapeFallback {
+                pixmap,
+                gc: mask_gc,
+            })
+        } else {
+            None
+        };
+        conn.shape_rectangles(
             shape::SO::SET,
-            shape::SK::BOUNDING,
+            shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
             window,
             0,
             0,
-            mask_pixmap,
+            &[],
         )?;
         conn.map_window(window)?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
@@ -159,12 +260,14 @@ impl LinuxOverlay {
             conn,
             root,
             window,
+            colormap,
+            depth,
+            argb,
             gc,
-            mask_pixmap,
+            fallback,
             back_pixmap,
-            background_pixel,
-            mask_gc,
             font,
+            text_bounds: HashMap::new(),
             bounds,
             client_atom,
             client_list_atom,
@@ -176,6 +279,9 @@ impl LinuxOverlay {
         })
     }
     fn pixel(&self, rgb: u32) -> u32 {
+        if self.argb {
+            return 0xff000000 | (rgb & 0x00ffffff);
+        }
         let channel = |value: u32, mask: u32| {
             if mask == 0 {
                 0
@@ -187,19 +293,43 @@ impl LinuxOverlay {
             | channel((rgb >> 8) & 255, self.green_mask)
             | channel(rgb & 255, self.blue_mask)
     }
-    fn draw(&self, x: f32, y: f32, text: &str, color: u32) -> Result<()> {
-        if x < 0. || y < 0. || x > i16::MAX as f32 || y > i16::MAX as f32 {
-            return Ok(());
-        }
+    fn draw(&mut self, x: f32, y: f32, text: &str, color: u32) -> Result<Option<Rectangle>> {
+        let Some((x, y)) = drawing_position(self.bounds, x, y) else {
+            return Ok(None);
+        };
+        let metrics = if let Some(metrics) = self.text_bounds.get(text) {
+            *metrics
+        } else {
+            let chars: Vec<_> = text
+                .bytes()
+                .map(|byte2| Char2b { byte1: 0, byte2 })
+                .collect();
+            let extents = self.conn.query_text_extents(self.font, &chars)?.reply()?;
+            let metrics = TextBounds {
+                left: extents.overall_left,
+                right: extents.overall_right,
+                ascent: i32::from(extents.overall_ascent),
+                descent: i32::from(extents.overall_descent),
+            };
+            self.text_bounds.insert(text.to_owned(), metrics);
+            metrics
+        };
         self.conn
             .change_gc(self.gc, &ChangeGCAux::new().foreground(self.pixel(color)))?;
         let mut item = vec![text.len() as u8, 0];
         item.extend_from_slice(text.as_bytes());
+        if let Some(mask) = &self.fallback {
+            self.conn.poly_text8(mask.pixmap, mask.gc, x, y, &item)?;
+        }
         self.conn
-            .poly_text8(self.mask_pixmap, self.mask_gc, x as i16, y as i16, &item)?;
-        self.conn
-            .poly_text8(self.back_pixmap, self.gc, x as i16, y as i16, &item)?;
-        Ok(())
+            .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
+        Ok(input_rectangle(
+            self.bounds,
+            i64::from(x) + i64::from(metrics.left),
+            i64::from(y) - i64::from(metrics.ascent),
+            i64::from(metrics.right - metrics.left),
+            i64::from(metrics.ascent + metrics.descent),
+        ))
     }
     pub fn active_path(&self, pools: &[WindowPool]) -> Result<Option<PathBuf>> {
         let reply = self
@@ -242,18 +372,26 @@ impl OverlayRenderer for LinuxOverlay {
                     .width(g.width as u32)
                     .height(g.height as u32),
             )?;
-            self.conn.free_pixmap(self.mask_pixmap)?;
             self.conn.free_pixmap(self.back_pixmap)?;
-            self.mask_pixmap = self.conn.generate_id()?;
             self.back_pixmap = self.conn.generate_id()?;
-            self.conn
-                .create_pixmap(1, self.mask_pixmap, self.root, g.width, g.height)?;
-            self.conn
-                .create_pixmap(g.depth, self.back_pixmap, self.root, g.width, g.height)?;
-            self.conn.change_window_attributes(
+            // Root geometry can be depth 24 even when the overlay is ARGB32.
+            self.conn.create_pixmap(
+                self.depth,
+                self.back_pixmap,
                 self.window,
-                &ChangeWindowAttributesAux::new().background_pixmap(self.back_pixmap),
+                g.width,
+                g.height,
             )?;
+            if let Some(mask) = &mut self.fallback {
+                self.conn.free_pixmap(mask.pixmap)?;
+                mask.pixmap = self.conn.generate_id()?;
+                self.conn
+                    .create_pixmap(1, mask.pixmap, self.root, g.width, g.height)?;
+                self.conn.change_window_attributes(
+                    self.window,
+                    &ChangeWindowAttributesAux::new().background_pixmap(self.back_pixmap),
+                )?;
+            }
         }
         let frame = [Rectangle {
             x: 0,
@@ -261,27 +399,48 @@ impl OverlayRenderer for LinuxOverlay {
             width: self.bounds.w as u16,
             height: self.bounds.h as u16,
         }];
+        // GXcopy writes zero alpha as well as zero RGB across the entire frame.
         self.conn
-            .change_gc(self.mask_gc, &ChangeGCAux::new().foreground(0))?;
-        self.conn
-            .poly_fill_rectangle(self.mask_pixmap, self.mask_gc, &frame)?;
-        self.conn.change_gc(
-            self.gc,
-            &ChangeGCAux::new().foreground(self.background_pixel),
-        )?;
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(0))?;
         self.conn
             .poly_fill_rectangle(self.back_pixmap, self.gc, &frame)?;
-        self.conn
-            .change_gc(self.mask_gc, &ChangeGCAux::new().foreground(1))?;
-
+        if let Some(mask) = &self.fallback {
+            self.conn
+                .change_gc(mask.gc, &ChangeGCAux::new().foreground(0))?;
+            self.conn
+                .poly_fill_rectangle(mask.pixmap, mask.gc, &frame)?;
+            self.conn
+                .change_gc(mask.gc, &ChangeGCAux::new().foreground(1))?;
+        }
+        let mut input = Vec::with_capacity(world.fish.len() + world.food.len() + world.pools.len());
         for f in world.fish.iter().filter(|f| !f.dormant) {
             let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
-            self.draw(f.screen_x, f.screen_y, physics::sprite(f, s), s.color)?;
+            if let Some(rect) = self.draw(f.screen_x, f.screen_y, physics::sprite(f, s), s.color)? {
+                input.push(rect);
+            }
         }
         for (i, p) in world.food.iter().enumerate() {
-            self.draw(p.x, p.y, [".", "o", "*"][i % 3], 0xffffff)?;
+            if let Some(rect) = self.draw(p.x, p.y, [".", "o", "*"][i % 3], 0xffffff)? {
+                input.push(rect);
+            }
         }
-
+        // Exclude the root Desktop, which would intercept every desktop click.
+        for pool in world
+            .pools
+            .iter()
+            .filter(|p| p.window_id != 0 && !p.is_minimized)
+        {
+            let r = pool.bounds;
+            if let Some(rect) = input_rectangle(
+                self.bounds,
+                i64::from(r.x),
+                i64::from(r.y),
+                i64::from(r.w),
+                i64::from(r.h),
+            ) {
+                input.push(rect);
+            }
+        }
         self.conn.copy_area(
             self.back_pixmap,
             self.window,
@@ -293,21 +452,24 @@ impl OverlayRenderer for LinuxOverlay {
             self.bounds.w as u16,
             self.bounds.h as u16,
         )?;
-        self.conn.shape_mask(
-            shape::SO::SET,
-            shape::SK::BOUNDING,
-            self.window,
-            0,
-            0,
-            self.mask_pixmap,
-        )?;
-        self.conn.shape_mask(
+        if let Some(mask) = &self.fallback {
+            self.conn.shape_mask(
+                shape::SO::SET,
+                shape::SK::BOUNDING,
+                self.window,
+                0,
+                0,
+                mask.pixmap,
+            )?;
+        }
+        self.conn.shape_rectangles(
             shape::SO::SET,
             shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
             self.window,
             0,
             0,
-            self.mask_pixmap,
+            &input,
         )?;
         self.conn.configure_window(
             self.window,
@@ -419,11 +581,14 @@ impl WindowTracker for LinuxOverlay {
 impl Drop for LinuxOverlay {
     fn drop(&mut self) {
         let _ = self.conn.free_gc(self.gc);
-        let _ = self.conn.free_gc(self.mask_gc);
-        let _ = self.conn.free_pixmap(self.mask_pixmap);
+        if let Some(mask) = &self.fallback {
+            let _ = self.conn.free_gc(mask.gc);
+            let _ = self.conn.free_pixmap(mask.pixmap);
+        }
         let _ = self.conn.free_pixmap(self.back_pixmap);
         let _ = self.conn.close_font(self.font);
         let _ = self.conn.destroy_window(self.window);
+        let _ = self.conn.free_colormap(self.colormap);
         let _ = self.conn.flush();
     }
 }
@@ -531,6 +696,153 @@ impl FileWatcher for DesktopWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drawing_coordinates_are_finite_and_in_range() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(drawing_position(screen, -100., -1.), Some((0, 0)));
+        assert_eq!(drawing_position(screen, 1920., 1080.), Some((1919, 1079)));
+        assert_eq!(
+            drawing_position(screen, f32::MAX, f32::MAX),
+            Some((1919, 1079))
+        );
+        assert_eq!(drawing_position(screen, f32::NAN, 0.), None);
+        assert_eq!(drawing_position(screen, 0., f32::INFINITY), None);
+        let large = Rect {
+            w: 65535,
+            h: 65535,
+            ..screen
+        };
+        assert_eq!(
+            drawing_position(large, 50000., 50000.),
+            Some((i16::MAX, i16::MAX))
+        );
+    }
+
+    #[test]
+    fn input_rectangles_clip_to_screen_without_wrapping() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let rect = |bounds, x, y, w, h| {
+            input_rectangle(bounds, x, y, w, h).map(|r| (r.x, r.y, r.width, r.height))
+        };
+        assert_eq!(rect(screen, -10, -20, 30, 40), Some((0, 0, 20, 20)));
+        assert_eq!(rect(screen, 1910, 1070, 50, 50), Some((1910, 1070, 10, 10)));
+        assert_eq!(rect(screen, 1920, 1080, 10, 10), None);
+        assert_eq!(rect(screen, -100, -100, 10, 10), None);
+        assert_eq!(rect(screen, 0, 0, 0, 10), None);
+        assert_eq!(
+            rect(
+                Rect {
+                    w: 65535,
+                    h: 65535,
+                    ..screen
+                },
+                40000,
+                0,
+                10,
+                10
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live composited X11 display"]
+    fn argb_frames_clear_old_pixels_without_bounding_shape() {
+        let mut overlay = LinuxOverlay::new().unwrap();
+        assert!(overlay.argb, "This regression test requires an ARGB visual");
+        assert!(overlay.fallback.is_none());
+        let mut world = World::new(
+            serde_json::from_str(include_str!("../../assets/config.json")).unwrap(),
+            serde_json::from_str(include_str!("../../assets/species.json")).unwrap(),
+            "/tmp".into(),
+            overlay.bounds,
+        )
+        .unwrap();
+        for fish in &mut world.fish {
+            fish.dormant = true;
+        }
+        world.fish[0].dormant = false;
+        world.fish[0].screen_x = 50.;
+        world.fish[0].screen_y = 50.;
+        let expected = 0xff000000 | world.species[0].color;
+        overlay.render(&world).unwrap();
+        let pixels = |overlay: &LinuxOverlay| {
+            let reply = overlay
+                .conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    overlay.back_pixmap,
+                    40,
+                    30,
+                    80,
+                    40,
+                    u32::MAX,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(reply.depth, 32);
+            reply
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| {
+                    let bytes = [b[0], b[1], b[2], b[3]];
+                    if overlay.conn.setup().image_byte_order == ImageOrder::LSB_FIRST {
+                        u32::from_le_bytes(bytes)
+                    } else {
+                        u32::from_be_bytes(bytes)
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = pixels(&overlay);
+        assert!(first.contains(&expected));
+        assert!(first.iter().all(|&p| p == 0 || p == expected));
+        world.fish[0].screen_x = 200.;
+        overlay.render(&world).unwrap();
+        assert!(
+            pixels(&overlay).iter().all(|&p| p == 0),
+            "Old sprite pixels must become fully transparent"
+        );
+        let shape = overlay
+            .conn
+            .shape_query_extents(overlay.window)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            !shape.bounding_shaped,
+            "ARGB windows must never use ShapeBounding"
+        );
+        for fish in &mut world.fish {
+            fish.dormant = true;
+        }
+        overlay.render(&world).unwrap();
+        let input = overlay
+            .conn
+            .shape_get_rectangles(overlay.window, shape::SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            input.rectangles.is_empty(),
+            "The root pool must not block desktop clicks"
+        );
+        overlay.input().unwrap();
+    }
+
     #[test]
     fn observes_file_open() {
         let path = std::env::temp_dir().join(format!("khoai-fish-watch-{}", std::process::id()));

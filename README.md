@@ -13,7 +13,8 @@ cargo build --release
 ```
 
 Requires an X11 session with SHAPE, XInput2, an EWMH window manager, and an
-existing `~/Desktop` directory. Native Wayland is not supported. Defaults are
+existing `~/Desktop` directory. ARGB transparency requires a running X11
+compositing manager. Native Wayland is not supported. Defaults are
 embedded in the executable; to use edited assets explicitly:
 
 ```sh
@@ -41,8 +42,9 @@ scaled by 25 to screen pixels per second. Stop with Ctrl-C or SIGTERM.
   center. Dragging windows moves their residents with them, preserving ownership
   when tanks separate. The Desktop does not connect otherwise separate windows.
 - Left-click feeds the tank under the pointer. XInput2 observes global clicks
-  without grabbing the pointer. Underlying applications still receive clicks on
-  empty water. Only the actual rendered glyph pixels intercept input.
+  without grabbing the pointer. Tight sprite rectangles and visible non-Desktop
+  window pools intercept input; empty desktop water passes clicks through.
+  Pool rectangles capture clicks for feeding instead of the underlying application.
 - Fish avoid the cursor, flock, chase and eat falling food, and bounce at screen
   boundaries. Food expires after 20 seconds and is capped at 256 pellets.
 
@@ -69,8 +71,11 @@ windows, and uses the X11 root rectangle as its screen boundary.
 
 `src/core` owns species, circadian rules, boids, food, and container ownership.
 `src/platform` defines renderer, window tracker, and watcher traits. Linux uses
-one override-redirect window, a reusable one-bit glyph mask, and the X11 fixed
-font. Windows implements the same traits with explicit TODO errors.
+one 32-bit ARGB override-redirect window, a transparent color buffer, and the X11
+fixed font. XRender confirms the visual's alpha channel. Each frame clears the
+buffer to transparent zero, draws opaque glyphs, and copies the complete frame.
+Only the input shape changes; the ARGB window never uses a bounding shape.
+Servers without an ARGB visual use the one-bit XShape rendering fallback. Windows implements the same traits with explicit TODO errors.
 
 The release profile optimizes for size and uses LTO, one codegen unit, and
 stripping. Dormant fish skip movement and rendering; the frame loop sleeps
@@ -84,7 +89,13 @@ containment, overlapping-window ownership and splitting, feeding, evacuation,
 and actual Linux `IN_OPEN` delivery. Live visual behavior requires a desktop
 session; the regular tests do not open an overlay.
 
-A local eight-second X11 smoke run with 75 fish and an empty test Desktop
+Before the ARGB renderer change, a local eight-second X11 smoke run with 75 fish and an empty test Desktop
 completed cleanly on SIGTERM: 3,032 KB peak process RSS and 0.03 seconds total
 CPU time (about 0.4% of one core). This short sample excludes X server/compositor
 usage and is not a guarantee for other desktops or large filesystem trees.
+
+To run the display-dependent ARGB pixel-clearing regression test:
+
+```sh
+cargo test argb_frames_clear_old_pixels_without_bounding_shape -- --ignored
+```
