@@ -1,11 +1,15 @@
 use super::*;
-use crate::core::physics;
+use crate::core::{
+    physics,
+    world::{intersection, ScreenWindow},
+};
 use notify::{
     event::{AccessKind, AccessMode},
     EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::mpsc::{self, Receiver},
 };
@@ -60,6 +64,122 @@ fn drawing_position(bounds: Rect, x: f32, y: f32) -> Option<(i16, i16)> {
     Some((x.clamp(0., max_x) as i16, y.clamp(0., max_y) as i16))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StackedClient {
+    window: u32,
+    frame: u32,
+}
+
+fn merge_stacking(ewmh: &[u32], tree: &[StackedClient]) -> Vec<StackedClient> {
+    if ewmh.is_empty() {
+        return tree.to_vec();
+    }
+    let mut result: Vec<_> = ewmh
+        .iter()
+        .filter_map(|id| tree.iter().find(|c| c.window == *id).copied())
+        .collect();
+    // Preserve EWMH order, inserting unlisted panels/popups at their root-tree level.
+    for (index, &candidate) in tree.iter().enumerate() {
+        if result.iter().any(|c| c.window == candidate.window) {
+            continue;
+        }
+        let before = result
+            .iter()
+            .position(|c| {
+                tree.iter()
+                    .position(|t| t.window == c.window)
+                    .is_some_and(|i| i > index)
+            })
+            .unwrap_or(result.len());
+        result.insert(before, candidate);
+    }
+    result
+}
+
+fn vanished_window(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(error.downcast_ref::<x11rb::errors::ReplyError>(), Some(x11rb::errors::ReplyError::X11Error(e))
+        if e.error_kind == x11rb::protocol::ErrorKind::Window || e.error_kind == x11rb::protocol::ErrorKind::Drawable)
+}
+
+struct WindowAtoms {
+    window_type: u32,
+    normal: u32,
+    desktop: u32,
+    state: u32,
+    hidden: u32,
+    frame_extents: u32,
+    workspace: u32,
+    current_workspace: u32,
+    wm_state: u32,
+}
+
+fn class_matches(class: &[u8], names: &[&str]) -> bool {
+    class.split(|&b| b == 0).any(|part| {
+        names
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name.as_bytes()))
+    })
+}
+
+fn is_file_manager(class: &[u8]) -> bool {
+    class_matches(
+        class,
+        &[
+            "thunar",
+            "nautilus",
+            "org.gnome.nautilus",
+            "dolphin",
+            "nemo",
+            "pcmanfm",
+            "caja",
+        ],
+    )
+}
+
+fn folder_from_title(title: &str, desktop: &Path, directories: &[PathBuf]) -> Option<PathBuf> {
+    let title = title.trim();
+    let matches = |name: &str| {
+        title == name
+            || title.starts_with(&format!("{name} - "))
+            || title.starts_with(&format!("{name} \u{2014} "))
+    };
+    let root = desktop.to_path_buf();
+    if let Some(path) = directories
+        .iter()
+        .chain(std::iter::once(&root))
+        .filter(|p| matches(&p.to_string_lossy()))
+        .max_by_key(|p| p.as_os_str().len())
+    {
+        return Some(path.clone());
+    }
+    let mut candidates = directories
+        .iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(matches));
+    let first = candidates.next();
+    if first.is_some() && candidates.next().is_none() {
+        return first.cloned();
+    }
+    let name = title
+        .split_once(" - ")
+        .or_else(|| title.split_once(" \u{2014} "))
+        .map(|(name, _)| name)
+        .unwrap_or(title);
+    if name.eq_ignore_ascii_case("Desktop") {
+        return Some(root);
+    }
+    None
+}
+
+const WAYLAND_ERROR: &str = "Wayland/XWayland is not supported: native Wayland application windows are invisible to X11 window tracking, so aquarium occlusion cannot be enforced. Start khoai-fish in a full X11/Xorg desktop session. No overlay was created.";
+
+fn wayland_session(session_type: Option<&str>, has_wayland_display: bool) -> bool {
+    match session_type {
+        Some(kind) if kind.eq_ignore_ascii_case("wayland") => true,
+        Some(kind) if kind.eq_ignore_ascii_case("x11") => false,
+        _ => has_wayland_display,
+    }
+}
+
 pub struct LinuxOverlay {
     conn: RustConnection,
     root: u32,
@@ -68,6 +188,10 @@ pub struct LinuxOverlay {
     depth: u8,
     argb: bool,
     gc: u32,
+    transfer_gc: u32,
+    debug_windows: bool,
+    debug_lines: RefCell<HashMap<u32, String>>,
+    debug_stack: Option<String>,
     fallback: Option<ShapeFallback>,
     back_pixmap: u32,
     font: u32,
@@ -77,13 +201,31 @@ pub struct LinuxOverlay {
     client_list_atom: u32,
     name_atom: u32,
     active_atom: u32,
+    window_atoms: WindowAtoms,
+    stacking: Vec<ScreenWindow>,
+    known_paths: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
     red_mask: u32,
     green_mask: u32,
     blue_mask: u32,
 }
 impl LinuxOverlay {
     pub fn new() -> Result<Self> {
+        let session = std::env::var("XDG_SESSION_TYPE").ok();
+        let has_wayland_display =
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if wayland_session(session.as_deref(), has_wayland_display) {
+            return Err(WAYLAND_ERROR.into());
+        }
         let (conn, index) = x11rb::connect(None)?;
+        // Also detect XWayland when session environment variables are absent or stale.
+        if conn.query_extension(b"XWAYLAND")?.reply()?.present {
+            return Err(WAYLAND_ERROR.into());
+        }
+        Self::from_connection(conn, index)
+    }
+
+    fn from_connection(conn: RustConnection, index: usize) -> Result<Self> {
         if conn
             .extension_information(shape::X11_EXTENSION_NAME)?
             .is_none()
@@ -163,6 +305,7 @@ impl LinuxOverlay {
         let window = conn.generate_id()?;
         let colormap = conn.generate_id()?;
         let gc = conn.generate_id()?;
+        let transfer_gc = conn.generate_id()?;
         let back_pixmap = conn.generate_id()?;
         let font = conn.generate_id()?;
         conn.create_colormap(ColormapAlloc::NONE, colormap, root, visual.visual_id)?
@@ -192,6 +335,18 @@ impl LinuxOverlay {
             window,
             &CreateGCAux::new()
                 .font(font)
+                .function(GX::COPY)
+                .plane_mask(u32::MAX)
+                .foreground(0)
+                .graphics_exposures(0),
+        )?
+        .check()?;
+        conn.create_gc(
+            transfer_gc,
+            window,
+            &CreateGCAux::new()
+                .function(GX::COPY)
+                .plane_mask(u32::MAX)
                 .foreground(0)
                 .graphics_exposures(0),
         )?
@@ -204,7 +359,7 @@ impl LinuxOverlay {
             width: bounds.w as u16,
             height: bounds.h as u16,
         }];
-        conn.poly_fill_rectangle(back_pixmap, gc, &frame)?;
+        conn.poly_fill_rectangle(back_pixmap, transfer_gc, &frame)?;
         let fallback = if !argb {
             let pixmap = conn.generate_id()?;
             let mask_gc = conn.generate_id()?;
@@ -255,6 +410,17 @@ impl LinuxOverlay {
         let client_list_atom = atom(b"_NET_CLIENT_LIST")?;
         let name_atom = atom(b"_NET_WM_NAME")?;
         let active_atom = atom(b"_NET_ACTIVE_WINDOW")?;
+        let window_atoms = WindowAtoms {
+            window_type: atom(b"_NET_WM_WINDOW_TYPE")?,
+            normal: atom(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
+            desktop: atom(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
+            state: atom(b"_NET_WM_STATE")?,
+            hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            frame_extents: atom(b"_NET_FRAME_EXTENTS")?,
+            workspace: atom(b"_NET_WM_DESKTOP")?,
+            current_workspace: atom(b"_NET_CURRENT_DESKTOP")?,
+            wm_state: atom(b"WM_STATE")?,
+        };
         conn.flush()?;
         Ok(Self {
             conn,
@@ -264,6 +430,10 @@ impl LinuxOverlay {
             depth,
             argb,
             gc,
+            transfer_gc,
+            debug_windows: false,
+            debug_lines: RefCell::new(HashMap::new()),
+            debug_stack: None,
             fallback,
             back_pixmap,
             font,
@@ -273,6 +443,10 @@ impl LinuxOverlay {
             client_list_atom,
             name_atom,
             active_atom,
+            window_atoms,
+            stacking: Vec::new(),
+            known_paths: Vec::new(),
+            directories: Vec::new(),
             red_mask,
             green_mask,
             blue_mask,
@@ -293,9 +467,16 @@ impl LinuxOverlay {
             | channel((rgb >> 8) & 255, self.green_mask)
             | channel(rgb & 255, self.blue_mask)
     }
-    fn draw(&mut self, x: f32, y: f32, text: &str, color: u32) -> Result<Option<Rectangle>> {
+    fn draw(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        color: u32,
+        regions: &[Rect],
+    ) -> Result<Vec<Rectangle>> {
         let Some((x, y)) = drawing_position(self.bounds, x, y) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let metrics = if let Some(metrics) = self.text_bounds.get(text) {
             *metrics
@@ -314,22 +495,41 @@ impl LinuxOverlay {
             self.text_bounds.insert(text.to_owned(), metrics);
             metrics
         };
+        let glyph = Rect {
+            x: i32::from(x) + metrics.left,
+            y: i32::from(y) - metrics.ascent,
+            w: metrics.right - metrics.left,
+            h: metrics.ascent + metrics.descent,
+        };
+        let clips: Vec<_> = regions
+            .iter()
+            .filter_map(|&r| intersection(r, glyph))
+            .filter_map(|r| {
+                input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
+            })
+            .collect();
+        if clips.is_empty() {
+            return Ok(clips);
+        }
         self.conn
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(self.pixel(color)))?;
+            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &clips)?;
+        self.conn.change_gc(
+            self.gc,
+            &ChangeGCAux::new()
+                .function(GX::COPY)
+                .plane_mask(u32::MAX)
+                .foreground(self.pixel(color)),
+        )?;
         let mut item = vec![text.len() as u8, 0];
         item.extend_from_slice(text.as_bytes());
         if let Some(mask) = &self.fallback {
+            self.conn
+                .set_clip_rectangles(ClipOrdering::UNSORTED, mask.gc, 0, 0, &clips)?;
             self.conn.poly_text8(mask.pixmap, mask.gc, x, y, &item)?;
         }
         self.conn
             .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
-        Ok(input_rectangle(
-            self.bounds,
-            i64::from(x) + i64::from(metrics.left),
-            i64::from(y) - i64::from(metrics.ascent),
-            i64::from(metrics.right - metrics.left),
-            i64::from(metrics.ascent + metrics.descent),
-        ))
+        Ok(clips)
     }
     pub fn active_path(&self, pools: &[WindowPool]) -> Result<Option<PathBuf>> {
         let reply = self
@@ -400,13 +600,17 @@ impl OverlayRenderer for LinuxOverlay {
             height: self.bounds.h as u16,
         }];
         // GXcopy writes zero alpha as well as zero RGB across the entire frame.
+        self.conn.change_gc(
+            self.transfer_gc,
+            &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
+        )?;
         self.conn
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(0))?;
-        self.conn
-            .poly_fill_rectangle(self.back_pixmap, self.gc, &frame)?;
+            .poly_fill_rectangle(self.back_pixmap, self.transfer_gc, &frame)?;
         if let Some(mask) = &self.fallback {
-            self.conn
-                .change_gc(mask.gc, &ChangeGCAux::new().foreground(0))?;
+            self.conn.change_gc(
+                mask.gc,
+                &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
+            )?;
             self.conn
                 .poly_fill_rectangle(mask.pixmap, mask.gc, &frame)?;
             self.conn
@@ -415,36 +619,64 @@ impl OverlayRenderer for LinuxOverlay {
         let mut input = Vec::with_capacity(world.fish.len() + world.food.len() + world.pools.len());
         for f in world.fish.iter().filter(|f| !f.dormant) {
             let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
-            if let Some(rect) = self.draw(f.screen_x, f.screen_y, physics::sprite(f, s), s.color)? {
-                input.push(rect);
-            }
+            input.extend(self.draw(
+                f.screen_x,
+                f.screen_y,
+                physics::sprite(f, s),
+                s.color,
+                world.fish_visible_regions(f),
+            )?);
         }
         for (i, p) in world.food.iter().enumerate() {
-            if let Some(rect) = self.draw(p.x, p.y, [".", "o", "*"][i % 3], 0xffffff)? {
-                input.push(rect);
-            }
+            input.extend(self.draw(
+                p.x,
+                p.y,
+                [".", "o", "*"][i % 3],
+                0xffffff,
+                world.visible_regions(p.owner_window_id),
+            )?);
         }
-        // Exclude the root Desktop, which would intercept every desktop click.
         for pool in world
             .pools
             .iter()
             .filter(|p| p.window_id != 0 && !p.is_minimized)
         {
-            let r = pool.bounds;
-            if let Some(rect) = input_rectangle(
-                self.bounds,
-                i64::from(r.x),
-                i64::from(r.y),
-                i64::from(r.w),
-                i64::from(r.h),
-            ) {
-                input.push(rect);
+            input.extend(
+                world
+                    .visible_regions(pool.window_id)
+                    .iter()
+                    .filter_map(|r| {
+                        input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
+                    }),
+            );
+        }
+        self.conn
+            .change_gc(self.transfer_gc, &ChangeGCAux::new().clip_mask(x11rb::NONE))?;
+        let occluded: Vec<_> = world
+            .occluded_regions()
+            .into_iter()
+            .filter_map(|r| {
+                input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
+            })
+            .collect();
+        if !occluded.is_empty() {
+            self.conn
+                .change_gc(self.transfer_gc, &ChangeGCAux::new().foreground(0))?;
+            self.conn
+                .poly_fill_rectangle(self.back_pixmap, self.transfer_gc, &occluded)?;
+            if let Some(mask) = &self.fallback {
+                self.conn.change_gc(
+                    mask.gc,
+                    &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
+                )?;
+                self.conn
+                    .poly_fill_rectangle(mask.pixmap, mask.gc, &occluded)?;
             }
         }
         self.conn.copy_area(
             self.back_pixmap,
             self.window,
-            self.gc,
+            self.transfer_gc,
             0,
             0,
             0,
@@ -479,108 +711,436 @@ impl OverlayRenderer for LinuxOverlay {
         Ok(())
     }
 }
-impl WindowTracker for LinuxOverlay {
-    fn windows(&mut self, paths: &[PathBuf]) -> Result<Vec<WindowPool>> {
-        let mut reply = self
-            .conn
-            .get_property(
-                false,
-                self.root,
-                self.client_atom,
-                AtomEnum::WINDOW,
-                0,
-                u32::MAX,
-            )?
-            .reply()?;
-        if reply.value.is_empty() {
-            reply = self
-                .conn
-                .get_property(
-                    false,
-                    self.root,
-                    self.client_list_atom,
-                    AtomEnum::WINDOW,
-                    0,
-                    u32::MAX,
-                )?
-                .reply()?;
+impl LinuxOverlay {
+    pub fn set_debug_windows(&mut self, enabled: bool) {
+        self.debug_windows = enabled;
+        self.debug_lines.borrow_mut().clear();
+        self.debug_stack = None;
+    }
+
+    fn debug_window(
+        &self,
+        candidate: StackedClient,
+        z: usize,
+        inspected: Option<&(ScreenWindow, Option<WindowPool>)>,
+    ) -> Result<()> {
+        if !self.debug_windows {
+            return Ok(());
         }
-        let mut pools = Vec::new();
-        for id in reply.value32().into_iter().flatten() {
-            if id == self.window {
+        let id = candidate.window;
+        let class = self
+            .conn
+            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
+            .reply()?
+            .value;
+        let mut title = self
+            .conn
+            .get_property(false, id, self.name_atom, AtomEnum::ANY, 0, 1024)?
+            .reply()?
+            .value;
+        if title.is_empty() {
+            title = self
+                .conn
+                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)?
+                .reply()?
+                .value;
+        }
+        let rect = if let Some((window, _)) = inspected {
+            window.bounds
+        } else {
+            self.screen_rect(id)?
+        };
+        let classification = match inspected {
+            Some((window, _)) if window.is_desktop => "Desktop",
+            Some((_, Some(_))) => "AllowedFileManager",
+            _ => "Occluder",
+        };
+        let escaped = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .chars()
+                .flat_map(char::escape_default)
+                .collect::<String>()
+        };
+        let attrs = self.conn.get_window_attributes(id)?.reply()?;
+        let states = self.property32(id, self.window_atoms.state, AtomEnum::ATOM)?;
+        let workspace = self.property32(id, self.window_atoms.workspace, AtomEnum::CARDINAL)?;
+        let line = format!("win_id=0x{id:x} frame=0x{:x} z={z} WM_CLASS=\"{}\" title=\"{}\" rect=({},{},{},{}) classification={classification} included={} viewable={} hidden={} workspace={workspace:?}",
+            candidate.frame, escaped(&class), escaped(&title), rect.x, rect.y, rect.w, rect.h, inspected.is_some(), attrs.map_state == MapState::VIEWABLE, states.contains(&self.window_atoms.hidden));
+        let mut previous = self.debug_lines.borrow_mut();
+        if previous.get(&id) != Some(&line) {
+            eprintln!("khoai-fish windows: {line}");
+            previous.insert(id, line);
+        }
+        Ok(())
+    }
+
+    fn root_ancestor(&self, id: u32) -> Result<u32> {
+        let mut current = id;
+        for _ in 0..64 {
+            let parent = self.conn.query_tree(current)?.reply()?.parent;
+            if parent == self.root || parent == x11rb::NONE {
+                return Ok(current);
+            }
+            current = parent;
+        }
+        Err("X11 window ancestry exceeds 64 levels".into())
+    }
+
+    pub fn stacking(&self) -> &[ScreenWindow] {
+        &self.stacking
+    }
+
+    fn property32(&self, window: u32, atom: u32, kind: AtomEnum) -> Result<Vec<u32>> {
+        let reply = self
+            .conn
+            .get_property(false, window, atom, kind, 0, u32::MAX)?
+            .reply()?;
+        Ok(reply.value32().into_iter().flatten().collect())
+    }
+
+    // Find real clients beneath WM frames, retaining unknown root windows as occluders.
+    fn clients_in_frame(&self, id: u32, known: &HashSet<u32>, depth: usize) -> Result<Vec<u32>> {
+        if id == self.window {
+            return Ok(Vec::new());
+        }
+        let attrs = self.conn.get_window_attributes(id)?.reply()?;
+        if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT {
+            return Ok(Vec::new());
+        }
+        if known.contains(&id) {
+            return Ok(vec![id]);
+        }
+        let state =
+            self.conn
+                .get_property(false, id, self.window_atoms.wm_state, AtomEnum::ANY, 0, 2)?;
+        let class =
+            self.conn
+                .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?;
+        let kind = self.conn.get_property(
+            false,
+            id,
+            self.window_atoms.window_type,
+            AtomEnum::ATOM,
+            0,
+            32,
+        )?;
+        let has_state = !state.reply()?.value.is_empty();
+        let has_class = !class.reply()?.value.is_empty();
+        let has_type = !kind.reply()?.value.is_empty();
+        if has_state || has_class || has_type {
+            return Ok(vec![id]);
+        }
+        let mut clients = Vec::new();
+        if depth < 16 {
+            for child in self.conn.query_tree(id)?.reply()?.children {
+                match self.clients_in_frame(child, known, depth + 1) {
+                    Ok(found) => clients.extend(found),
+                    Err(e) if vanished_window(e.as_ref()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(clients)
+    }
+
+    fn root_stacking(&self, known: &HashSet<u32>) -> Result<Vec<StackedClient>> {
+        let mut stack = Vec::new();
+        let mut known_frames: HashMap<u32, Vec<u32>> = HashMap::new();
+        // Resolve listed clients directly, even when a WM frame has its own WM_CLASS.
+        for &id in known.iter().filter(|&&id| id != self.window) {
+            match self.root_ancestor(id) {
+                Ok(frame) => known_frames.entry(frame).or_default().push(id),
+                Err(e) if vanished_window(e.as_ref()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // QueryTree children are ordered bottom-to-top, including WM frames.
+        for frame in self.conn.query_tree(self.root)?.reply()?.children {
+            if frame == self.window {
                 continue;
             }
-            let query = || -> Result<Option<WindowPool>> {
-                let attrs = self.conn.get_window_attributes(id)?.reply()?;
-                let mut title = self
-                    .conn
-                    .get_property(false, id, self.name_atom, AtomEnum::ANY, 0, 1024)?
-                    .reply()?
-                    .value;
-                if title.is_empty() {
-                    title = self
-                        .conn
-                        .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)?
-                        .reply()?
-                        .value;
+            let collect = || -> Result<Vec<StackedClient>> {
+                let attrs = self.conn.get_window_attributes(frame)?.reply()?;
+                if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT
+                {
+                    return Ok(Vec::new());
                 }
-                let title = String::from_utf8_lossy(&title);
-                let full: Vec<_> = paths
-                    .iter()
-                    .filter(|p| title.contains(p.to_string_lossy().as_ref()))
-                    .collect();
-                let candidates = if full.is_empty() {
-                    paths
-                        .iter()
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|s| s.to_str())
-                                .map(|name| {
-                                    title.as_ref() == name
-                                        || title.starts_with(&format!("{name} - "))
-                                        || title.starts_with(&format!("{name} \u{2014} "))
-                                })
-                                .unwrap_or(false)
-                        })
-                        .collect::<Vec<_>>()
+                let mut clients = if let Some(clients) = known_frames.get(&frame) {
+                    clients.clone()
                 } else {
-                    // A nested full path also contains its ancestor names.
-                    full.into_iter()
-                        .max_by_key(|p| p.as_os_str().len())
-                        .into_iter()
-                        .collect()
+                    self.clients_in_frame(frame, known, 0)?
                 };
-                if candidates.len() != 1 {
-                    return Ok(None);
+                if clients.is_empty() {
+                    clients.push(frame);
                 }
-                let geom = self.conn.get_geometry(id)?.reply()?;
-                let pos = self
-                    .conn
-                    .translate_coordinates(id, self.root, 0, 0)?
-                    .reply()?;
-                Ok(Some(WindowPool {
-                    window_id: id as u64,
-                    target_path: candidates[0].clone(),
-                    bounds: Rect {
-                        x: pos.dst_x as i32,
-                        y: pos.dst_y as i32,
-                        w: geom.width as i32,
-                        h: geom.height as i32,
-                    },
-                    is_minimized: attrs.map_state != MapState::VIEWABLE,
-                }))
+                Ok(clients
+                    .into_iter()
+                    .map(|window| StackedClient { window, frame })
+                    .collect())
             };
-            // Windows can disappear between EWMH enumeration and geometry lookup.
-            if let Ok(Some(p)) = query() {
-                pools.push(p);
+            match collect() {
+                Ok(clients) => stack.extend(clients),
+                Err(e) if vanished_window(e.as_ref()) => {}
+                Err(e) => return Err(e),
             }
         }
+        Ok(stack)
+    }
+
+    fn screen_rect(&self, id: u32) -> Result<Rect> {
+        let geometry = self.conn.get_geometry(id)?;
+        let position = self.conn.translate_coordinates(id, self.root, 0, 0)?;
+        let geometry = geometry.reply()?;
+        let position = position.reply()?;
+        let border = i32::from(geometry.border_width);
+        Ok(Rect {
+            x: i32::from(position.dst_x) - border,
+            y: i32::from(position.dst_y) - border,
+            w: i32::from(geometry.width) + 2 * border,
+            h: i32::from(geometry.height) + 2 * border,
+        })
+    }
+
+    fn inspect_window(
+        &self,
+        id: u32,
+        frame_window: Option<u32>,
+        workspace: Option<u32>,
+        desktop: &Path,
+    ) -> Result<Option<(ScreenWindow, Option<WindowPool>)>> {
+        if id == self.window {
+            return Ok(None);
+        }
+        // Queue independent metadata requests before waiting for their replies.
+        let attrs = self.conn.get_window_attributes(id)?;
+        let types = self.conn.get_property(
+            false,
+            id,
+            self.window_atoms.window_type,
+            AtomEnum::ATOM,
+            0,
+            32,
+        )?;
+        let state =
+            self.conn
+                .get_property(false, id, self.window_atoms.state, AtomEnum::ATOM, 0, 64)?;
+        let class =
+            self.conn
+                .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?;
+        let workspace_prop = self.conn.get_property(
+            false,
+            id,
+            self.window_atoms.workspace,
+            AtomEnum::CARDINAL,
+            0,
+            1,
+        )?;
+        let attrs = attrs.reply()?;
+        let types: Vec<_> = types.reply()?.value32().into_iter().flatten().collect();
+        let state: Vec<_> = state.reply()?.value32().into_iter().flatten().collect();
+        let class = class.reply()?.value;
+        let window_workspace = workspace_prop.reply()?.value32().and_then(|mut v| v.next());
+        if attrs.map_state != MapState::VIEWABLE
+            || attrs.class != WindowClass::INPUT_OUTPUT
+            || state.contains(&self.window_atoms.hidden)
+            || matches!((workspace, window_workspace), (Some(current), Some(other)) if other != u32::MAX && current != other)
+        {
+            return Ok(None);
+        }
+        let geom = self.conn.get_geometry(id)?;
+        let pos = self.conn.translate_coordinates(id, self.root, 0, 0)?;
+        let frame = self.conn.get_property(
+            false,
+            id,
+            self.window_atoms.frame_extents,
+            AtomEnum::CARDINAL,
+            0,
+            4,
+        )?;
+        let geom = geom.reply()?;
+        let pos = pos.reply()?;
+        let extents: Vec<_> = frame
+            .reply()?
+            .value32()
+            .into_iter()
+            .flatten()
+            .map(|v| v.min(65535) as i32)
+            .collect();
+        let client = Rect {
+            x: pos.dst_x as i32,
+            y: pos.dst_y as i32,
+            w: geom.width as i32,
+            h: geom.height as i32,
+        };
+        let is_desktop = types.contains(&self.window_atoms.desktop)
+            || (types.is_empty()
+                && class_matches(&class, &["xfdesktop", "nemo-desktop", "desktop_window"]));
+        let mut outer = if !is_desktop && extents.len() == 4 {
+            Rect {
+                x: client.x - extents[0],
+                y: client.y - extents[2],
+                w: client.w + extents[0] + extents[1],
+                h: client.h + extents[2] + extents[3],
+            }
+        } else {
+            let border = i32::from(geom.border_width);
+            Rect {
+                x: client.x - border,
+                y: client.y - border,
+                w: client.w + 2 * border,
+                h: client.h + 2 * border,
+            }
+        };
+        if !is_desktop {
+            if let Some(frame) = frame_window.filter(|&frame| frame != id) {
+                // Include actual frame borders even if extents are absent or stale.
+                let frame = self.screen_rect(frame)?;
+                let right = (outer.x + outer.w).max(frame.x + frame.w);
+                let bottom = (outer.y + outer.h).max(frame.y + frame.h);
+                outer.x = outer.x.min(frame.x);
+                outer.y = outer.y.min(frame.y);
+                outer.w = right - outer.x;
+                outer.h = bottom - outer.y;
+            }
+        }
+        let visible = ScreenWindow {
+            window_id: id.into(),
+            bounds: outer,
+            is_desktop,
+        };
+        // EWMH defines an unset window type as NORMAL, including Electron clients.
+        let is_normal = types.is_empty() || types.contains(&self.window_atoms.normal);
+        if is_desktop || !is_normal || !is_file_manager(&class) {
+            return Ok(Some((visible, None)));
+        }
+        let mut title = self
+            .conn
+            .get_property(false, id, self.name_atom, AtomEnum::ANY, 0, 1024)?
+            .reply()?
+            .value;
+        if title.is_empty() {
+            title = self
+                .conn
+                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)?
+                .reply()?
+                .value;
+        }
+        let Some(path) =
+            folder_from_title(&String::from_utf8_lossy(&title), desktop, &self.directories)
+        else {
+            return Ok(Some((visible, None)));
+        };
+        let inset = 36.min(client.h);
+        let bounds = Rect {
+            y: client.y + inset,
+            h: client.h - inset,
+            ..client
+        };
+        let pool = (bounds.w > 0 && bounds.h > 0).then_some(WindowPool {
+            window_id: id.into(),
+            target_path: path,
+            bounds,
+            is_minimized: false,
+        });
+        Ok(Some((visible, pool)))
+    }
+}
+impl WindowTracker for LinuxOverlay {
+    fn windows(&mut self, desktop: &Path, paths: &[PathBuf]) -> Result<Vec<WindowPool>> {
+        if self.known_paths != paths {
+            self.directories = paths
+                .iter()
+                .filter(|p| p.starts_with(desktop) && p.is_dir())
+                .cloned()
+                .collect();
+            self.known_paths = paths.to_vec();
+        }
+        let clients = self.property32(self.root, self.client_list_atom, AtomEnum::WINDOW)?;
+        let ewmh = self.property32(self.root, self.client_atom, AtomEnum::WINDOW)?;
+        let known: HashSet<_> = clients.iter().chain(&ewmh).copied().collect();
+        let tree = self.root_stacking(&known)?;
+        let mut candidates = merge_stacking(&ewmh, &tree);
+        // Never silently drop an EWMH client because a tree snapshot missed it.
+        for &id in ewmh.iter().chain(&clients) {
+            if id == self.window || candidates.iter().any(|c| c.window == id) {
+                continue;
+            }
+            match self.root_ancestor(id) {
+                Ok(frame) => candidates.push(StackedClient { window: id, frame }),
+                Err(e) if vanished_window(e.as_ref()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.debug_windows {
+            let line = format!(
+                "root=0x{:x} excluded_overlay=0x{:x} source={} listed={} candidates={:?}",
+                self.root,
+                self.window,
+                if ewmh.is_empty() {
+                    "QueryTree"
+                } else {
+                    "EWMH+QueryTree"
+                },
+                clients.len(),
+                candidates
+            );
+            if self.debug_stack.as_ref() != Some(&line) {
+                eprintln!("khoai-fish windows: {line}");
+                self.debug_stack = Some(line);
+            }
+            let ids: HashSet<_> = candidates.iter().map(|c| c.window).collect();
+            self.debug_lines.borrow_mut().retain(|id, _| {
+                if ids.contains(id) {
+                    true
+                } else {
+                    eprintln!("khoai-fish windows: win_id=0x{id:x} removed=true");
+                    false
+                }
+            });
+        }
+        let workspace = self
+            .property32(
+                self.root,
+                self.window_atoms.current_workspace,
+                AtomEnum::CARDINAL,
+            )?
+            .first()
+            .copied();
+        let mut pools = Vec::new();
+        let mut stacking = Vec::new();
+        for (z, candidate) in candidates.into_iter().enumerate() {
+            let inspected =
+                self.inspect_window(candidate.window, Some(candidate.frame), workspace, desktop);
+            if let Ok(result) = &inspected {
+                if let Err(e) = self.debug_window(candidate, z, result.as_ref()) {
+                    if !vanished_window(e.as_ref()) {
+                        return Err(e);
+                    }
+                }
+            }
+            match inspected {
+                Ok(Some((window, pool))) => {
+                    stacking.push(window);
+                    pools.extend(pool);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // A client may close between enumeration and its property replies.
+                    if vanished_window(e.as_ref()) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.stacking = stacking;
         Ok(pools)
     }
 }
 impl Drop for LinuxOverlay {
     fn drop(&mut self) {
         let _ = self.conn.free_gc(self.gc);
+        let _ = self.conn.free_gc(self.transfer_gc);
         if let Some(mask) = &self.fallback {
             let _ = self.conn.free_gc(mask.gc);
             let _ = self.conn.free_pixmap(mask.pixmap);
@@ -696,6 +1256,100 @@ impl FileWatcher for DesktopWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Protocol tests inspect controlled synthetic X11 windows, not desktop coverage.
+    fn test_overlay() -> LinuxOverlay {
+        let (conn, index) = x11rb::connect(None).unwrap();
+        LinuxOverlay::from_connection(conn, index).unwrap()
+    }
+
+    #[test]
+    fn wayland_sessions_are_rejected_before_creating_an_overlay() {
+        assert!(wayland_session(Some("wayland"), true));
+        assert!(wayland_session(Some("WAYLAND"), false));
+        assert!(wayland_session(None, true));
+        assert!(wayland_session(Some(""), true));
+        assert!(!wayland_session(Some("x11"), false));
+        assert!(!wayland_session(Some("x11"), true)); // Server extension still checked.
+        assert!(!wayland_session(None, false));
+    }
+
+    #[test]
+    fn root_tree_fallback_and_unlisted_windows_keep_their_z_order() {
+        let tree = [
+            StackedClient {
+                window: 1,
+                frame: 101,
+            },
+            StackedClient {
+                window: 2,
+                frame: 102,
+            },
+            StackedClient {
+                window: 3,
+                frame: 3,
+            },
+            StackedClient {
+                window: 4,
+                frame: 104,
+            },
+        ];
+        assert_eq!(merge_stacking(&[], &tree), tree);
+        assert_eq!(merge_stacking(&[1, 2, 4], &tree), tree); // Unlisted panel between clients.
+        assert_eq!(merge_stacking(&[1, 99, 2, 4], &tree), tree); // Closed client omitted.
+    }
+
+    #[test]
+    fn only_exact_file_manager_classes_match() {
+        for class in [
+            "Thunar",
+            "NAUTILUS",
+            "org.gnome.Nautilus",
+            "Dolphin",
+            "Nemo",
+            "PCManFM",
+            "Caja",
+        ] {
+            assert!(is_file_manager(format!("instance\0{class}\0").as_bytes()));
+        }
+        for class in [
+            b"code\0Code\0".as_slice(),
+            b"firefox\0Firefox\0",
+            b"terminal\0Terminal\0",
+            b"fake-thunar\0fake-thunar\0",
+            b"nemo-desktop\0Nemo-desktop\0",
+        ] {
+            assert!(!is_file_manager(class));
+        }
+    }
+
+    #[test]
+    fn folder_titles_resolve_unambiguously_under_desktop() {
+        let root = Path::new("/home/test/Desktop");
+        let directories = vec![
+            root.join("work"),
+            root.join("a/shared"),
+            root.join("b/shared"),
+        ];
+        assert_eq!(
+            folder_from_title("work - Thunar", root, &directories),
+            Some(root.join("work"))
+        );
+        assert_eq!(
+            folder_from_title("/home/test/Desktop/a/shared - Files", root, &directories),
+            Some(root.join("a/shared"))
+        );
+        assert_eq!(folder_from_title("shared - Nemo", root, &directories), None);
+        assert_eq!(
+            folder_from_title("Desktop - Files", root, &directories),
+            Some(root.to_path_buf())
+        );
+        assert_eq!(
+            folder_from_title("Downloads - Dolphin", root, &directories),
+            None
+        );
+    }
+
     #[test]
     fn drawing_coordinates_are_finite_and_in_range() {
         let screen = Rect {
@@ -757,8 +1411,319 @@ mod tests {
 
     #[test]
     #[ignore = "requires a live composited X11 display"]
+    fn reparented_untyped_clients_use_screen_geometry_and_tree_fallback() {
+        use x11rb::wrapper::ConnectionExt as _;
+        let mut overlay = test_overlay();
+        overlay.set_debug_windows(true);
+        let conn = &overlay.conn;
+        let frame = conn.generate_id().unwrap();
+        let client = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            frame,
+            overlay.root,
+            140,
+            160,
+            314,
+            236,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.create_window(
+            0,
+            client,
+            frame,
+            7,
+            29,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.change_property8(
+            PropMode::REPLACE,
+            client,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"code\0Code\0",
+        )
+        .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            client,
+            overlay.window_atoms.frame_extents,
+            AtomEnum::CARDINAL,
+            &[7, 7, 29, 7],
+        )
+        .unwrap();
+        conn.map_window(client).unwrap();
+        conn.map_window(frame).unwrap().check().unwrap();
+        let geometry = conn.get_geometry(client).unwrap().reply().unwrap();
+        assert_eq!((geometry.x, geometry.y), (7, 29));
+        let (window, pool) = overlay
+            .inspect_window(client, Some(frame), None, Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            window.bounds,
+            Rect {
+                x: 140,
+                y: 160,
+                w: 314,
+                h: 236
+            }
+        );
+        assert!(!window.is_desktop);
+        assert!(pool.is_none());
+        let tree = overlay.root_stacking(&HashSet::new()).unwrap();
+        assert!(tree.contains(&StackedClient {
+            window: client,
+            frame
+        }));
+        assert!(!tree
+            .iter()
+            .any(|c| c.window == overlay.window || c.frame == overlay.window));
+        assert!(merge_stacking(&[], &tree).contains(&StackedClient {
+            window: client,
+            frame
+        }));
+        // A classed WM frame must not replace an EWMH-listed application client.
+        conn.change_property8(
+            PropMode::REPLACE,
+            frame,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"xfwm4\0Xfwm4\0",
+        )
+        .unwrap();
+        let tree = overlay.root_stacking(&HashSet::from([client])).unwrap();
+        assert!(tree.contains(&StackedClient {
+            window: client,
+            frame
+        }));
+        assert!(!tree.iter().any(|c| c.window == frame));
+        overlay
+            .debug_window(
+                StackedClient {
+                    window: client,
+                    frame,
+                },
+                0,
+                Some(&(window.clone(), None)),
+            )
+            .unwrap();
+        // Missing extents still use the translated outer frame.
+        conn.delete_property(client, overlay.window_atoms.frame_extents)
+            .unwrap();
+        let (window, _) = overlay
+            .inspect_window(client, Some(frame), None, Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            window.bounds,
+            Rect {
+                x: 140,
+                y: 160,
+                w: 314,
+                h: 236
+            }
+        );
+        // An untyped file manager is NORMAL too, and its pane remains client-relative.
+        conn.change_property8(
+            PropMode::REPLACE,
+            client,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"thunar\0Thunar\0",
+        )
+        .unwrap();
+        conn.change_property8(
+            PropMode::REPLACE,
+            client,
+            overlay.name_atom,
+            AtomEnum::STRING,
+            b"Desktop - Thunar",
+        )
+        .unwrap();
+        let (_, pool) = overlay
+            .inspect_window(client, Some(frame), None, Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pool.unwrap().bounds,
+            Rect {
+                x: 147,
+                y: 225,
+                w: 300,
+                h: 164
+            }
+        );
+        conn.unmap_window(frame).unwrap().check().unwrap();
+        assert!(overlay
+            .inspect_window(client, Some(frame), None, Path::new("/tmp"))
+            .unwrap()
+            .is_none());
+        assert!(!overlay
+            .root_stacking(&HashSet::new())
+            .unwrap()
+            .iter()
+            .any(|c| c.window == client || c.frame == frame));
+        conn.destroy_window(frame).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a live composited X11 display"]
+    fn window_metadata_filters_apps_hidden_windows_and_desktop_surfaces() {
+        use x11rb::wrapper::ConnectionExt as _;
+        let overlay = test_overlay();
+        let conn = &overlay.conn;
+        let id = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            id,
+            overlay.root,
+            100,
+            100,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            overlay.window_atoms.window_type,
+            AtomEnum::ATOM,
+            &[overlay.window_atoms.normal],
+        )
+        .unwrap();
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"thunar\0Thunar\0",
+        )
+        .unwrap();
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            overlay.name_atom,
+            AtomEnum::STRING,
+            b"Desktop - Thunar",
+        )
+        .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            overlay.window_atoms.frame_extents,
+            AtomEnum::CARDINAL,
+            &[2, 2, 24, 2],
+        )
+        .unwrap();
+        conn.map_window(id).unwrap().check().unwrap();
+        let (window, pool) = overlay
+            .inspect_window(id, None, Some(0), Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            window.bounds,
+            Rect {
+                x: 98,
+                y: 76,
+                w: 304,
+                h: 226
+            }
+        );
+        let pool = pool.unwrap();
+        assert_eq!(pool.target_path, Path::new("/tmp"));
+        assert_eq!(
+            pool.bounds,
+            Rect {
+                x: 100,
+                y: 136,
+                w: 300,
+                h: 164
+            }
+        );
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"code\0Code\0",
+        )
+        .unwrap();
+        let (window, pool) = overlay
+            .inspect_window(id, None, Some(0), Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert!(pool.is_none());
+        assert!(!window.is_desktop);
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            overlay.window_atoms.state,
+            AtomEnum::ATOM,
+            &[overlay.window_atoms.hidden],
+        )
+        .unwrap();
+        assert!(overlay
+            .inspect_window(id, None, Some(0), Path::new("/tmp"))
+            .unwrap()
+            .is_none());
+        conn.delete_property(id, overlay.window_atoms.state)
+            .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            overlay.window_atoms.workspace,
+            AtomEnum::CARDINAL,
+            &[1],
+        )
+        .unwrap();
+        assert!(overlay
+            .inspect_window(id, None, Some(0), Path::new("/tmp"))
+            .unwrap()
+            .is_none());
+        conn.delete_property(id, overlay.window_atoms.workspace)
+            .unwrap();
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            overlay.window_atoms.window_type,
+            AtomEnum::ATOM,
+            &[overlay.window_atoms.desktop],
+        )
+        .unwrap();
+        let (window, pool) = overlay
+            .inspect_window(id, None, Some(0), Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        assert!(window.is_desktop);
+        assert!(pool.is_none());
+        conn.destroy_window(id).unwrap().check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a live composited X11 display"]
     fn argb_frames_clear_old_pixels_without_bounding_shape() {
-        let mut overlay = LinuxOverlay::new().unwrap();
+        let mut overlay = test_overlay();
         assert!(overlay.argb, "This regression test requires an ARGB visual");
         assert!(overlay.fallback.is_none());
         let mut world = World::new(
@@ -810,6 +1775,84 @@ mod tests {
         let first = pixels(&overlay);
         assert!(first.contains(&expected));
         assert!(first.iter().all(|&p| p == 0 || p == expected));
+        // Clip through the middle of a glyph, rather than hiding just its anchor.
+        let editor = ScreenWindow {
+            window_id: 99,
+            bounds: Rect {
+                x: 55,
+                y: 0,
+                w: 100,
+                h: 100,
+            },
+            is_desktop: false,
+        };
+        world.sync_visibility(std::slice::from_ref(&editor));
+        overlay
+            .conn
+            .change_gc(
+                overlay.transfer_gc,
+                &ChangeGCAux::new()
+                    .function(GX::COPY)
+                    .plane_mask(u32::MAX)
+                    .foreground(0),
+            )
+            .unwrap();
+        overlay
+            .conn
+            .poly_fill_rectangle(
+                overlay.back_pixmap,
+                overlay.transfer_gc,
+                &[Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: overlay.bounds.w as u16,
+                    height: overlay.bounds.h as u16,
+                }],
+            )
+            .unwrap();
+        let fish = &world.fish[0];
+        let species = &world.species[0];
+        overlay
+            .draw(
+                fish.screen_x,
+                fish.screen_y,
+                physics::sprite(fish, species),
+                species.color,
+                world.fish_visible_regions(fish),
+            )
+            .unwrap();
+        // No final erase pass has run: zero occluded pixels proves the drawing GC clips them.
+        let clipped = pixels(&overlay);
+        for (index, &pixel) in clipped.iter().enumerate() {
+            let x = 40 + (index % 80) as i32;
+            if x >= 55 {
+                assert_eq!(pixel, 0, "No sprite strokes may appear over an editor");
+            } else {
+                assert_eq!(pixel, first[index]);
+            }
+        }
+        overlay.render(&world).unwrap();
+        let input = overlay
+            .conn
+            .shape_get_rectangles(overlay.window, shape::SK::INPUT)
+            .unwrap()
+            .reply()
+            .unwrap();
+        for r in input.rectangles {
+            assert!(intersection(
+                Rect {
+                    x: r.x.into(),
+                    y: r.y.into(),
+                    w: r.width.into(),
+                    h: r.height.into()
+                },
+                editor.bounds
+            )
+            .is_none());
+        }
+        world.feed(60., 50.);
+        assert!(world.food.is_empty());
+        world.sync_visibility(&[]);
         world.fish[0].screen_x = 200.;
         overlay.render(&world).unwrap();
         assert!(

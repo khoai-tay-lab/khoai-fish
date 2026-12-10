@@ -30,7 +30,11 @@ impl OverlayRenderer for WindowsOverlay {
     }
 }
 impl WindowTracker for WindowsOverlay {
-    fn windows(&mut self, _paths: &[PathBuf]) -> Result<Vec<WindowPool>> {
+    fn windows(
+        &mut self,
+        _desktop: &std::path::Path,
+        _paths: &[PathBuf],
+    ) -> Result<Vec<WindowPool>> {
         Err("TODO: Enumerate Explorer windows".into())
     }
 }

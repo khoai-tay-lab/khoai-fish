@@ -21,7 +21,7 @@ pub trait OverlayRenderer {
     fn render(&mut self, world: &World) -> Result<()>;
 }
 pub trait WindowTracker {
-    fn windows(&mut self, paths: &[PathBuf]) -> Result<Vec<WindowPool>>;
+    fn windows(&mut self, desktop: &std::path::Path, paths: &[PathBuf]) -> Result<Vec<WindowPool>>;
 }
 pub trait FileWatcher {
     fn events(&mut self) -> Result<Vec<FileEvent>>;

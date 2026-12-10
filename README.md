@@ -14,7 +14,12 @@ cargo build --release
 
 Requires an X11 session with SHAPE, XInput2, an EWMH window manager, and an
 existing `~/Desktop` directory. ARGB transparency requires a running X11
-compositing manager. Native Wayland is not supported. Defaults are
+compositing manager. Wayland/XWayland sessions are rejected before an overlay is
+created: X11 cannot enumerate native Wayland app windows, so an empty X11 window
+list cannot safely be treated as exposed wallpaper. Use a full X11/Xorg desktop
+session. Supporting Wayland requires a compositor-specific integration; changing
+DISPLAY or forcing only this app through XWayland does not solve occlusion.
+Defaults are
 embedded in the executable; to use edited assets explicitly:
 
 ```sh
@@ -25,6 +30,26 @@ The default is 75 fish at 30 FPS. Configuration accepts 50-100 fish and 1-120 FP
 Species IDs must be unique; sprites must be printable ASCII, 1-10 characters.
 Add species records to expand the aquarium (including 50 species). Speeds are
 scaled by 25 to screen pixels per second. Stop with Ctrl-C or SIGTERM.
+
+## Window diagnostics
+
+```sh
+./target/release/khoai-fish --debug-windows 2> /tmp/khoai-fish-windows.log
+```
+
+The flag logs detected window IDs, frame IDs, stacking order, escaped WM_CLASS
+and title, screen bounds, classification, visibility, hidden state, and workspace.
+It prints a snapshot at startup and logs entries again only when they change.
+`Desktop`, `AllowedFileManager`, and `Occluder` identify each window's role;
+`included=false` explains windows omitted from the visible scene. The overlay's
+own excluded ID is logged in the snapshot header. Titles are included only when
+this flag is enabled. The log is useful when reproducing issues on another WM.
+
+Known EWMH clients are resolved directly through their parent chain even if the
+WM frame has its own WM_CLASS. Glyph drawing uses per-sprite geometric clip
+rectangles on a dedicated drawing GC; clearing and copying use a separate GC
+with GXcopy and all planes enabled. Occlusion does not depend on the final
+defensive zero-alpha pass.
 
 ## Behavior
 
@@ -41,31 +66,48 @@ scaled by 25 to screen pixels per second. Stop with Ctrl-C or SIGTERM.
 - Overlapping open tanks transfer ownership to the closest containing window
   center. Dragging windows moves their residents with them, preserving ownership
   when tanks separate. The Desktop does not connect otherwise separate windows.
-- Left-click feeds the tank under the pointer. XInput2 observes global clicks
-  without grabbing the pointer. Tight sprite rectangles and visible non-Desktop
-  window pools intercept input; empty desktop water passes clicks through.
-  Pool rectangles capture clicks for feeding instead of the underlying application.
+- Fish appear only on exposed Desktop wallpaper and inside supported file
+  manager panes. Desktop fish are clipped behind every visible application;
+  folder fish are clipped to their pane and behind higher windows in the stack.
+- Left-click feeds only exposed Desktop water or an unobstructed file manager
+  pane. Rendering, input regions, and feeding share the same occlusion regions.
+  Pane rectangles capture feeding clicks; clicks over other apps pass through.
 - Fish avoid the cursor, flock, chase and eat falling food, and bounce at screen
   boundaries. Food expires after 20 seconds and is capped at 256 pellets.
 
 ## Desktop integration limits
 
-X11 does not provide a universal mapping from application windows to file paths
-or desktop icon positions. Window matching uses full paths or unique basename
-window titles; ambiguous matches are ignored. Applications that omit the path
-and basename from their title cannot become tanks. Closed containers use a
-bottom-edge portal, rather than the desktop's actual icon coordinates. The
-filesystem inventory is capped at 10,000 entries; symlink directories are not
-traversed. Window geometry and active-window changes are sampled every 100 ms;
-filesystem inventory changes are coalesced for one second.
+Folder pools require a normal window with a matching WM_CLASS: Thunar,
+Nautilus (including org.gnome.Nautilus), Dolphin, Nemo, PCManFM, or Caja.
+Matching is case-insensitive. Only directory paths under the configured Desktop
+are eligible; a "Desktop" title resolves to the root Desktop path. Ambiguous
+basename titles are ignored. Editors and other applications remain occluders,
+even if their title matches a folder. Desktop-type surfaces remain the depth-zero
+base tank. Missing window types default to NORMAL. Hidden, minimized, and other-workspace
+windows are excluded.
+
+The tracker samples EWMH stacking and geometry each frame, including frame
+extents for occlusion. Folder panes begin 36 pixels below the client top edge.
+This is a fixed inset, not widget-level inspection of each file manager's UI.
+The same rectangle subtraction clips entire glyphs, food, and input regions,
+including partially covered sprites. Root-tree children supply stacking when EWMH lists are empty and add unlisted
+panels/popups otherwise. Reparented clients are resolved through their frames;
+both client and frame coordinates are translated to the root. Frame extents and
+actual frame bounds cover titlebars and borders. A final zero-alpha pass clears
+all pixels outside the union of exposed aquarium regions before presentation.
+
+X11 does not expose universal desktop icon coordinates. Closed containers use a
+bottom-edge portal instead. The inventory is capped at 10,000 entries; symlink
+directories are not traversed. Filesystem changes are coalesced for one second.
 
 `notify` handles recursive filesystem changes. A separate nonblocking inotify
 subscription handles `IN_OPEN`, which notify 6 does not subscribe to. Any process
 opening a file can evacuate its fish, including indexers; Linux does not identify
 an open as a human action. Fish never modify the files they inhabit. Raw click
 positions use the latest pointer sample, so very fast movement can shift a food
-drop by one frame. The overlay stays above applications, including unrelated
-windows, and uses the X11 root rectangle as its screen boundary.
+drop by one frame. The overlay window stays above clients, but pixels and input
+regions over occluding applications remain transparent and click-through. It
+uses the X11 root rectangle as its screen boundary.
 
 ## Structure and resource targets
 
@@ -97,5 +139,5 @@ usage and is not a guarantee for other desktops or large filesystem trees.
 To run the display-dependent ARGB pixel-clearing regression test:
 
 ```sh
-cargo test argb_frames_clear_old_pixels_without_bounding_shape -- --ignored
+cargo test platform::linux::tests -- --ignored --test-threads=1
 ```

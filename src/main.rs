@@ -42,13 +42,19 @@ fn run() -> platform::Result<()> {
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help") {
-        println!("khoai-fish [--config PATH] [--species PATH]\nRequires X11, SHAPE and an existing Desktop directory. Ctrl-C stops the aquarium.");
+        println!("khoai-fish [--config PATH] [--species PATH] [--debug-windows]\nRequires X11, SHAPE and an existing Desktop directory. Ctrl-C stops the aquarium.");
         return Ok(());
     }
     let mut config_text = include_str!("../assets/config.json").to_string();
     let mut species_text = include_str!("../assets/species.json").to_string();
+    let mut debug_windows = false;
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--debug-windows" {
+            debug_windows = true;
+            i += 1;
+            continue;
+        }
         let path = args.get(i + 1).ok_or("Expected a path after option")?;
         match args[i].as_str() {
             "--config" => config_text = std::fs::read_to_string(path)?,
@@ -75,12 +81,12 @@ fn run() -> platform::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let mut overlay = LinuxOverlay::new()?;
+    overlay.set_debug_windows(debug_windows);
     let mut world = World::new(config, species, desktop.clone(), overlay.bounds())?;
     scan(&desktop, &mut world.containers);
     let mut watcher = DesktopWatcher::new(&desktop)?;
     let frame = Duration::from_secs_f64(1. / world.config.fps as f64);
     let mut previous = Instant::now();
-    let mut tracking = previous - Duration::from_secs(1);
     let mut active = None;
     let mut dirty = false;
     let mut last_scan = previous;
@@ -118,10 +124,11 @@ fn run() -> platform::Result<()> {
             dirty = false;
             last_scan = start;
         }
-        if tracking.elapsed() >= Duration::from_millis(100) {
-            let pools = overlay.windows(&world.containers)?;
+        {
+            let pools = overlay.windows(&desktop, &world.containers)?;
             let new_active = overlay.active_path(&pools)?;
             world.sync_pools(pools, overlay.bounds());
+            world.sync_visibility(overlay.stacking());
             if new_active != active {
                 if let Some(p) = &new_active {
                     if p.is_file() {
@@ -130,7 +137,6 @@ fn run() -> platform::Result<()> {
                 }
                 active = new_active;
             }
-            tracking = start;
         }
         for (x, y) in input.clicks {
             world.feed(x, y);

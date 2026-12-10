@@ -1,6 +1,75 @@
 use super::{circadian, physics, types::*};
 use rand::Rng;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+// Visible client windows in bottom-to-top stacking order, including occluders.
+#[derive(Debug, Clone)]
+pub struct ScreenWindow {
+    pub window_id: u64,
+    pub bounds: Rect,
+    pub is_desktop: bool,
+}
+
+pub fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    (right > x && bottom > y).then_some(Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    })
+}
+
+fn subtract(regions: Vec<Rect>, cover: Rect) -> Vec<Rect> {
+    let mut result = Vec::new();
+    for r in regions {
+        let Some(i) = intersection(r, cover) else {
+            result.push(r);
+            continue;
+        };
+        for part in [
+            Rect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: i.y - r.y,
+            },
+            Rect {
+                x: r.x,
+                y: i.y + i.h,
+                w: r.w,
+                h: r.y + r.h - i.y - i.h,
+            },
+            Rect {
+                x: r.x,
+                y: i.y,
+                w: i.x - r.x,
+                h: i.h,
+            },
+            Rect {
+                x: i.x + i.w,
+                y: i.y,
+                w: r.x + r.w - i.x - i.w,
+                h: i.h,
+            },
+        ] {
+            if part.w > 0 && part.h > 0 {
+                result.push(part);
+            }
+        }
+    }
+    result
+}
+
+fn covers(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32
+}
 
 pub struct World {
     pub fish: Vec<Fish>,
@@ -9,6 +78,8 @@ pub struct World {
     pub species: Vec<Species>,
     pub config: Config,
     pub containers: Vec<PathBuf>,
+    stacking: Option<Vec<ScreenWindow>>,
+    visibility: HashMap<u64, Vec<Rect>>,
 }
 impl World {
     pub fn new(
@@ -75,6 +146,8 @@ impl World {
             species,
             config,
             containers: vec![],
+            stacking: None,
+            visibility: HashMap::from([(0, vec![bounds])]),
         })
     }
     pub fn sync_pools(&mut self, mut pools: Vec<WindowPool>, bounds: Rect) {
@@ -85,8 +158,8 @@ impl World {
             }
             let old = self.pools.iter().find(|p| p.window_id == f.owner_window_id);
             if let Some(new) = pools.iter().find(|p| {
-                (p.window_id == f.owner_window_id
-                    || (f.dormant && p.target_path == f.current_container))
+                p.target_path == f.current_container
+                    && (p.window_id == f.owner_window_id || f.dormant)
                     && !p.is_minimized
             }) {
                 if let Some(old) = old {
@@ -102,17 +175,96 @@ impl World {
         }
         self.pools.truncate(1);
         self.pools.append(&mut pools);
+        self.rebuild_visibility();
     }
+    pub fn sync_visibility(&mut self, windows: &[ScreenWindow]) {
+        self.stacking = Some(windows.to_vec());
+        self.rebuild_visibility();
+    }
+
+    fn rebuild_visibility(&mut self) {
+        let fallback: Vec<_> = self
+            .pools
+            .iter()
+            .filter(|p| p.window_id != 0 && !p.is_minimized)
+            .map(|p| ScreenWindow {
+                window_id: p.window_id,
+                bounds: p.bounds,
+                is_desktop: false,
+            })
+            .collect();
+        let stack = self.stacking.as_deref().unwrap_or(&fallback);
+        let screen = self.pools[0].bounds;
+        self.visibility.clear();
+        for pool in self.pools.iter().filter(|p| !p.is_minimized) {
+            let mut regions = Vec::new();
+            let above = if pool.window_id == 0 {
+                // Multiple desktop surfaces can cover separate monitors.
+                for desktop in stack.iter().filter(|w| w.is_desktop) {
+                    if let Some(r) = intersection(screen, desktop.bounds) {
+                        let mut addition = vec![r];
+                        for &old in &regions {
+                            addition = subtract(addition, old);
+                        }
+                        regions.extend(addition);
+                    }
+                }
+                if !stack.iter().any(|w| w.is_desktop) {
+                    regions.push(screen);
+                }
+                stack
+            } else {
+                let Some(index) = stack.iter().position(|w| w.window_id == pool.window_id) else {
+                    continue;
+                };
+                regions.extend(intersection(screen, pool.bounds));
+                &stack[index + 1..]
+            };
+            for window in above.iter().filter(|w| !w.is_desktop) {
+                regions = subtract(regions, window.bounds);
+            }
+            self.visibility.insert(pool.window_id, regions);
+        }
+    }
+
+    pub fn visible_regions(&self, owner: u64) -> &[Rect] {
+        self.visibility
+            .get(&owner)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn fish_visible_regions(&self, fish: &Fish) -> &[Rect] {
+        // Depth-zero fish belong behind every window, even during an ownership transition.
+        self.visible_regions(if fish.depth == 0 {
+            0
+        } else {
+            fish.owner_window_id
+        })
+    }
+
+    pub fn occluded_regions(&self) -> Vec<Rect> {
+        // A final transparent-clear pass must preserve only exposed tank pixels.
+        let mut blocked = vec![self.pools[0].bounds];
+        for regions in self.visibility.values() {
+            for &visible in regions {
+                blocked = subtract(blocked, visible);
+            }
+        }
+        blocked
+    }
+
     pub fn feed(&mut self, x: f32, y: f32) {
         if self.food.len() >= 256 {
             return;
         }
-        if let Some(p) = self
-            .pools
-            .iter()
-            .rev()
-            .find(|p| !p.is_minimized && p.bounds.contains(x, y))
-        {
+        if let Some(p) = self.pools.iter().rev().find(|p| {
+            !p.is_minimized
+                && self
+                    .visible_regions(p.window_id)
+                    .iter()
+                    .any(|&r| covers(r, x, y))
+        }) {
             self.food.push(Food {
                 x,
                 y,
@@ -342,6 +494,174 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn occlusion_blocks_desktop_and_only_higher_windows_block_pools() {
+        let mut w = world();
+        let pool = WindowPool {
+            window_id: 10,
+            target_path: "/Desktop/folder".into(),
+            bounds: Rect {
+                x: 100,
+                y: 136,
+                w: 400,
+                h: 264,
+            },
+            is_minimized: false,
+        };
+        w.sync_pools(vec![pool.clone()], w.pools[0].bounds);
+        let desktop = ScreenWindow {
+            window_id: 1,
+            bounds: w.pools[0].bounds,
+            is_desktop: true,
+        };
+        let folder = ScreenWindow {
+            window_id: 10,
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                w: 400,
+                h: 300,
+            },
+            is_desktop: false,
+        };
+        let editor = ScreenWindow {
+            window_id: 20,
+            bounds: Rect {
+                x: 300,
+                y: 100,
+                w: 300,
+                h: 300,
+            },
+            is_desktop: false,
+        };
+        w.sync_visibility(&[desktop.clone(), folder.clone(), editor.clone()]);
+        assert!(w
+            .visible_regions(0)
+            .iter()
+            .all(|r| !r.overlaps(&editor.bounds) && !r.overlaps(&folder.bounds)));
+        assert_eq!(
+            w.visible_regions(10),
+            &[Rect {
+                x: 100,
+                y: 136,
+                w: 200,
+                h: 264
+            }]
+        );
+        w.feed(350., 200.); // Covered by the editor.
+        w.feed(150., 120.); // File manager toolbar.
+        assert!(w.food.is_empty());
+        w.feed(150., 200.);
+        assert_eq!(w.food.last().unwrap().owner_window_id, 10);
+        w.feed(50., 50.);
+        assert_eq!(w.food.last().unwrap().owner_window_id, 0);
+        w.sync_visibility(&[desktop, editor, folder]);
+        assert_eq!(w.visible_regions(10), &[pool.bounds]);
+        w.feed(350., 200.);
+        assert_eq!(w.food.last().unwrap().owner_window_id, 10);
+        // Hiding/minimizing the manager removes it from the visible snapshot.
+        w.sync_pools(vec![], w.pools[0].bounds);
+        w.sync_visibility(&[]);
+        assert!(w.visible_regions(10).is_empty());
+        w.feed(150., 200.);
+        assert_eq!(w.food.last().unwrap().owner_window_id, 0);
+    }
+
+    #[test]
+    fn final_clear_preserves_only_exposed_tanks_and_depth_zero_stays_on_wallpaper() {
+        let mut w = world();
+        let pane = Rect {
+            x: 100,
+            y: 136,
+            w: 300,
+            h: 200,
+        };
+        w.sync_pools(
+            vec![WindowPool {
+                window_id: 10,
+                target_path: "/Desktop/folder".into(),
+                bounds: pane,
+                is_minimized: false,
+            }],
+            w.pools[0].bounds,
+        );
+        let lower_app = ScreenWindow {
+            window_id: 20,
+            bounds: Rect {
+                x: 50,
+                y: 50,
+                w: 400,
+                h: 400,
+            },
+            is_desktop: false,
+        };
+        let manager = ScreenWindow {
+            window_id: 10,
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                w: 300,
+                h: 236,
+            },
+            is_desktop: false,
+        };
+        let upper_app = ScreenWindow {
+            window_id: 30,
+            bounds: Rect {
+                x: 250,
+                y: 100,
+                w: 200,
+                h: 300,
+            },
+            is_desktop: false,
+        };
+        w.sync_visibility(&[lower_app, manager, upper_app]);
+        let clear = w.occluded_regions();
+        assert!(clear.iter().any(|&r| covers(r, 300., 200.)));
+        assert!(clear.iter().any(|&r| covers(r, 150., 110.))); // Toolbar.
+        assert!(!clear.iter().any(|&r| covers(r, 150., 200.))); // Exposed manager pane.
+        assert!(!clear.iter().any(|&r| covers(r, 10., 10.))); // Wallpaper.
+        w.fish[0].owner_window_id = 10;
+        w.fish[0].depth = 0;
+        assert!(!w
+            .fish_visible_regions(&w.fish[0])
+            .iter()
+            .any(|&r| covers(r, 150., 200.)));
+        w.fish[0].depth = 1;
+        assert!(w
+            .fish_visible_regions(&w.fish[0])
+            .iter()
+            .any(|&r| covers(r, 150., 200.)));
+    }
+
+    #[test]
+    fn rectangle_subtraction_preserves_only_exposed_pixels() {
+        let base = Rect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        let cover = Rect {
+            x: 3,
+            y: 2,
+            w: 4,
+            h: 5,
+        };
+        let regions = subtract(vec![base], cover);
+        assert_eq!(regions.iter().map(|r| r.w * r.h).sum::<i32>(), 80);
+        for x in 0..10 {
+            for y in 0..10 {
+                let count = regions
+                    .iter()
+                    .filter(|&&r| covers(r, x as f32, y as f32))
+                    .count();
+                assert_eq!(count, usize::from(!covers(cover, x as f32, y as f32)));
+            }
+        }
+        assert!(subtract(vec![base], base).is_empty());
+    }
+
     #[test]
     fn overlap_and_split() {
         let mut w = world();
