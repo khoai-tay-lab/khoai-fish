@@ -248,6 +248,28 @@ pub fn contain(f: &mut Fish, r: Rect) {
     }
 }
 
+pub fn reflect_if_inside(f: &mut Fish, bounds: Rect, previous: (f32, f32)) -> bool {
+    if !bounds.contains(previous.0, previous.1) {
+        return false;
+    }
+    contain(f, bounds);
+    true
+}
+
+pub fn overflow_impulse(f: &mut Fish, bounds: Rect) {
+    let nearest_x = f
+        .screen_x
+        .clamp(bounds.x as f32, (bounds.x + bounds.w) as f32);
+    let nearest_y = f
+        .screen_y
+        .clamp(bounds.y as f32, (bounds.y + bounds.h) as f32);
+    let dx = f.screen_x - nearest_x;
+    let dy = f.screen_y - nearest_y;
+    let distance = dx.hypot(dy).max(0.001);
+    f.vx = dx / distance * 70. + f.vx * 0.2;
+    f.vy = dy / distance * 70. + f.vy * 0.2;
+}
+
 pub fn place_inside(f: &mut Fish, r: Rect) {
     let seed = (f.id as u64).wrapping_mul(2654435761);
     let fx = 0.2 + (seed % 601) as f32 / 1000.;
@@ -256,16 +278,11 @@ pub fn place_inside(f: &mut Fish, r: Rect) {
     f.screen_y = r.y as f32 + 13_f32.min(r.h as f32) + (r.h - 17).max(0) as f32 * fy;
 }
 
-pub fn exit_target(f: &Fish, r: Rect) -> (f32, f32) {
-    let left = (r.x as f32, r.center().1);
-    let top = (r.center().0, r.y as f32);
-    if (f.screen_x - left.0).hypot(f.screen_y - left.1)
-        <= (f.screen_x - top.0).hypot(f.screen_y - top.1)
-    {
-        left
-    } else {
-        top
-    }
+pub fn exit_target(_f: &Fish, r: Rect) -> (f32, f32) {
+    (
+        (r.x + 12).min(r.x + r.w - 1) as f32,
+        (r.y + 12).min(r.y + r.h - 1) as f32,
+    )
 }
 
 pub fn steer_to_exit(f: &mut Fish, bounds: Rect, dt: f32) {
@@ -287,8 +304,8 @@ pub fn update_food(food: &mut Food, dt: f32) {
 }
 
 pub fn at_exit(f: &Fish, r: Rect) -> bool {
-    (f.screen_x <= r.x as f32 + 12. && (f.screen_y - r.center().1).abs() <= 24.)
-        || (f.screen_y <= r.y as f32 + 12. && (f.screen_x - r.center().0).abs() <= 24.)
+    let (x, y) = exit_target(f, r);
+    (f.screen_x - x).hypot(f.screen_y - y) <= 18.
 }
 
 #[cfg(test)]
@@ -313,6 +330,26 @@ mod tests {
             habitat_goal: HabitatGoal::Stay,
             target_food_id: None,
         }
+    }
+
+    #[test]
+    fn wall_reflection_requires_a_previous_position_inside_the_tank() {
+        let bounds = Rect {
+            x: 100,
+            y: 100,
+            w: 300,
+            h: 300,
+        };
+        let mut fish = fish_at(0, 410., 200., 10, "/Desktop/folder");
+        fish.vx = 30.;
+        assert!(reflect_if_inside(&mut fish, bounds, (390., 200.)));
+        assert_eq!(fish.screen_x, 400.);
+        assert_eq!(fish.vx, -30.);
+        fish.screen_x = 410.;
+        fish.vx = 30.;
+        assert!(!reflect_if_inside(&mut fish, bounds, (410., 200.)));
+        assert_eq!(fish.screen_x, 410.);
+        assert_eq!(fish.vx, 30.);
     }
 
     fn pellet(id: u64, x: f32, y: f32, owner: Option<u64>, path: &str) -> Food {

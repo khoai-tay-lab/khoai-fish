@@ -8,6 +8,18 @@ use std::{
 pub const MAX_CONTAINER_DEPTH: u32 = 4;
 const OFFSCREEN_TIMEOUT: f32 = 10.;
 const SCRIPT_INTERVAL: f32 = 15.;
+const DESKTOP_SPRITE_PADDING: i32 = 48;
+
+fn inset_desktop(rect: Rect) -> Rect {
+    let x = DESKTOP_SPRITE_PADDING.min((rect.w - 1).max(0) / 2);
+    let y = DESKTOP_SPRITE_PADDING.min((rect.h - 1).max(0) / 2);
+    Rect {
+        x: rect.x + x,
+        y: rect.y + y,
+        w: (rect.w - 2 * x).max(1),
+        h: (rect.h - 2 * y).max(1),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionTarget {
@@ -301,16 +313,20 @@ fn random_desktop_point(
     portals: &[Portal],
     rng: &mut impl Rng,
 ) -> (f32, f32) {
-    let mut allowed = if regions.is_empty() {
+    let allowed = if regions.is_empty() {
         vec![screen]
     } else {
         regions.to_vec()
     };
+    let mut allowed: Vec<_> = allowed
+        .into_iter()
+        .filter_map(|r| intersection(r, screen))
+        .collect();
     for portal in portals {
         allowed = subtract(allowed, portal.bounds);
     }
     if allowed.is_empty() {
-        return random_point_in_rect(regions.first().copied().unwrap_or(screen), 0, rng);
+        return random_point_in_rect(screen, 0, rng);
     }
     let area: i64 = allowed
         .iter()
@@ -369,6 +385,38 @@ fn fish_bounds(
         .unwrap_or(pools[0].bounds)
 }
 
+fn eject_overflow(
+    fish: &mut Fish,
+    shrunk_bounds: Rect,
+    pools: &[WindowPool],
+    root: &Path,
+    home: Option<&Path>,
+) {
+    let parent = container_parent(&fish.current_container, root, home);
+    physics::overflow_impulse(fish, shrunk_bounds);
+    fish.current_container = parent.clone();
+    fish.depth = fish.depth.saturating_sub(1);
+    fish.owner_window_id = if parent == root {
+        0
+    } else {
+        pools
+            .iter()
+            .rev()
+            .find(|pool| {
+                !pool.is_minimized
+                    && pool.target_path == parent
+                    && pool.bounds.contains(fish.screen_x, fish.screen_y)
+            })
+            .map_or(u64::MAX, |pool| pool.window_id)
+    };
+    fish.dormant = fish.owner_window_id == u64::MAX;
+    fish.state = FishState::Evacuate;
+    fish.habitat_goal = HabitatGoal::Stay;
+    fish.transition_cooldown = 1.;
+    fish.last_portal = None;
+    fish.target_food_id = None;
+}
+
 pub struct World {
     pub fish: Vec<Fish>,
     pub food: Vec<Food>,
@@ -393,6 +441,7 @@ pub struct World {
     offscreen: HashMap<PathBuf, OffscreenState>,
     desktop_unseen_duration: f32,
     desktop_script_timer: f32,
+    desktop_work_rect: Rect,
 }
 impl World {
     pub fn new(
@@ -481,7 +530,25 @@ impl World {
             offscreen: HashMap::new(),
             desktop_unseen_duration: 0.,
             desktop_script_timer: 0.,
+            desktop_work_rect: bounds,
         })
+    }
+    pub fn set_desktop_work_rect(&mut self, rect: Rect) {
+        let screen = self.pools[0].bounds;
+        let next = intersection(rect, screen).unwrap_or(screen);
+        if self.desktop_work_rect == next {
+            return;
+        }
+        self.desktop_work_rect = next;
+        let swim = inset_desktop(next);
+        for fish in self.fish.iter_mut().filter(|fish| fish.depth == 0) {
+            physics::contain(fish, swim);
+        }
+        self.rebuild_visibility();
+    }
+
+    fn desktop_swim_rect(&self) -> Rect {
+        inset_desktop(self.desktop_work_rect)
     }
     pub fn set_virtual_home(&mut self, home: Option<PathBuf>) {
         if self.virtual_home != home {
@@ -622,6 +689,8 @@ impl World {
         if self.pools[0].bounds == bounds && self.pools[1..] == pools {
             return;
         }
+        let root = self.pools[0].target_path.clone();
+        let home = self.virtual_home.clone();
         self.pools[0].bounds = bounds;
         for pool in self.pools.iter().skip(1) {
             self.offscreen
@@ -633,7 +702,10 @@ impl World {
             if f.owner_window_id == 0 {
                 continue;
             }
-            let old = self.pools.iter().find(|p| p.window_id == f.owner_window_id);
+            let old = self
+                .pools
+                .iter()
+                .find(|p| p.window_id == f.owner_window_id && p.target_path == f.current_container);
             let available =
                 |p: &&WindowPool| p.target_path == f.current_container && !p.is_minimized;
             let new = pools
@@ -642,12 +714,21 @@ impl World {
                 .find(|p| p.window_id == f.owner_window_id)
                 .or_else(|| pools.iter().rev().find(available));
             if let Some(new) = new {
-                if !f.dormant && f.owner_window_id == new.window_id {
+                if !f.dormant && f.owner_window_id == new.window_id && old.is_some() {
                     if let Some(old) = old {
-                        f.screen_x += (new.bounds.x - old.bounds.x) as f32;
-                        f.screen_y += (new.bounds.y - old.bounds.y) as f32;
+                        let resized = old.bounds.w != new.bounds.w || old.bounds.h != new.bounds.h;
+                        if resized {
+                            if old.bounds.contains(f.screen_x, f.screen_y)
+                                && !new.bounds.contains(f.screen_x, f.screen_y)
+                            {
+                                eject_overflow(f, new.bounds, &pools, &root, home.as_deref());
+                                continue;
+                            }
+                        } else {
+                            f.screen_x += (new.bounds.x - old.bounds.x) as f32;
+                            f.screen_y += (new.bounds.y - old.bounds.y) as f32;
+                        }
                     }
-                    physics::contain(f, new.bounds);
                 } else {
                     physics::place_inside(f, new.bounds);
                     f.transition_cooldown = 2.;
@@ -712,7 +793,7 @@ impl World {
             let above = if pool.window_id == 0 {
                 // Multiple desktop surfaces can cover separate monitors.
                 for desktop in stack.iter().filter(|w| w.is_desktop) {
-                    if let Some(r) = intersection(screen, desktop.bounds) {
+                    if let Some(r) = intersection(self.desktop_work_rect, desktop.bounds) {
                         let mut addition = vec![r];
                         for &old in &regions {
                             addition = subtract(addition, old);
@@ -721,7 +802,7 @@ impl World {
                     }
                 }
                 if !stack.iter().any(|w| w.is_desktop) {
-                    regions.push(screen);
+                    regions.push(self.desktop_work_rect);
                 }
                 stack
             } else {
@@ -1048,6 +1129,7 @@ impl World {
 
     fn advance_offscreen(&mut self, dt: f32, hour: u32, rng: &mut impl Rng) {
         let root = self.pools[0].target_path.clone();
+        let desktop_swim_rect = self.desktop_swim_rect();
         for fish in self.fish.iter().filter(|fish| fish.depth > 0) {
             if !self.offscreen.contains_key(&fish.current_container) {
                 self.offscreen
@@ -1093,7 +1175,7 @@ impl World {
                 for fish in self.fish.iter_mut().filter(|fish| fish.depth == 0) {
                     (fish.screen_x, fish.screen_y) = random_desktop_point(
                         desktop_regions,
-                        self.pools[0].bounds,
+                        desktop_swim_rect,
                         desktop_portals,
                         rng,
                     );
@@ -1268,7 +1350,7 @@ impl World {
                 if target == root {
                     (fish.screen_x, fish.screen_y) = random_desktop_point(
                         desktop_regions,
-                        self.pools[0].bounds,
+                        desktop_swim_rect,
                         desktop_portals,
                         rng,
                     );
@@ -1311,6 +1393,7 @@ impl World {
             return;
         }
         let root = self.pools[0].target_path.clone();
+        let desktop_swim_rect = self.desktop_swim_rect();
         let home = self.virtual_home.as_deref();
         let peers = self.fish.clone();
         let mut populations = HashMap::<&Path, usize>::new();
@@ -1400,7 +1483,11 @@ impl World {
                 }
                 continue;
             }
-            let tank_bounds = fish_bounds(f, &self.pools, &self.offscreen);
+            let tank_bounds = if f.depth == 0 {
+                desktop_swim_rect
+            } else {
+                fish_bounds(f, &self.pools, &self.offscreen)
+            };
             let gateway = if f.depth == 0 && f.habitat_goal == HabitatGoal::DiveToChild {
                 open_window_gateway((f.screen_x, f.screen_y), &self.pools, &self.visibility)
             } else {
@@ -1506,19 +1593,23 @@ impl World {
                     continue;
                 }
             }
+            let owner_before_transfer = f.owner_window_id;
             transfer_owner_with_home(f, &self.pools, &root, home);
             let tank_bounds = fish_bounds(f, &self.pools, &self.offscreen);
-            physics::contain(f, tank_bounds);
-            let screen = self.pools[0].bounds;
-            physics::contain(
-                f,
-                Rect {
-                    x: screen.x,
-                    y: screen.y,
-                    w: (screen.w - 1).max(0),
-                    h: (screen.h - 1).max(0),
-                },
-            );
+            if f.depth > 0
+                && f.owner_window_id == owner_before_transfer
+                && !tank_bounds.contains(previous.0, previous.1)
+            {
+                eject_overflow(f, tank_bounds, &self.pools, &root, home);
+                continue;
+            }
+            if f.depth == 0 {
+                physics::contain(f, desktop_swim_rect);
+            } else {
+                physics::reflect_if_inside(f, tank_bounds, previous);
+                let screen = self.pools[0].bounds;
+                physics::reflect_if_inside(f, screen, previous);
+            }
             let exposed = self
                 .visibility
                 .get(&f.owner_window_id)
@@ -1637,6 +1728,26 @@ fn transfer_owner_with_home(f: &mut Fish, pools: &[WindowPool], root: &Path, hom
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_fish_bounce_inside_padded_workarea() {
+        let mut w = quiet_world();
+        w.fish.truncate(1);
+        w.set_desktop_work_rect(Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 650,
+        });
+        let fish = &mut w.fish[0];
+        fish.screen_x = 500.;
+        fish.screen_y = 599.;
+        fish.vx = 0.;
+        fish.vy = 50.;
+        fish.habitat_goal = HabitatGoal::Stay;
+        w.step(0.2, 12, (-1000., -1000.));
+        assert!(w.fish[0].screen_y <= 602.);
+        assert!(w.fish[0].vy <= 0.);
+    }
     #[test]
     fn preferred_portals_outweigh_nearer_ordinary_folders() {
         let mut w = world();
@@ -2073,6 +2184,122 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_a_folder_ejects_trimmed_fish_without_moving_their_screen_position() {
+        let mut w = world();
+        w.fish.truncate(2);
+        let folder = pool(10, "/Desktop/HoCa", 100);
+        w.sync_pools(vec![folder.clone()], w.pools[0].bounds);
+        for fish in &mut w.fish {
+            fish.current_container = folder.target_path.clone();
+            fish.depth = 1;
+            fish.owner_window_id = folder.window_id;
+            fish.dormant = false;
+            fish.state = FishState::SwimIdle;
+        }
+        (w.fish[0].screen_x, w.fish[0].screen_y) = (350., 250.);
+        (w.fish[1].screen_x, w.fish[1].screen_y) = (150., 250.);
+        (w.fish[0].vx, w.fish[0].vy) = (10., 0.);
+        let mut smaller = folder.clone();
+        smaller.bounds.w = 200;
+        w.sync_pools(vec![smaller], w.pools[0].bounds);
+        assert_eq!(w.fish[0].current_container, w.pools[0].target_path);
+        assert_eq!(w.fish[0].depth, 0);
+        assert_eq!(w.fish[0].owner_window_id, 0);
+        assert_eq!((w.fish[0].screen_x, w.fish[0].screen_y), (350., 250.));
+        assert_eq!(w.fish[0].state, FishState::Evacuate);
+        assert!(w.fish[0].vx > 0.);
+        assert_eq!(w.fish[1].current_container, folder.target_path);
+        assert_eq!(w.fish[1].owner_window_id, folder.window_id);
+        assert_eq!((w.fish[1].screen_x, w.fish[1].screen_y), (150., 250.));
+    }
+
+    #[test]
+    fn shrinking_a_nested_folder_ejects_into_its_open_parent() {
+        let mut w = world();
+        w.fish.truncate(1);
+        let parent = WindowPool {
+            window_id: 10,
+            target_path: "/Desktop/a".into(),
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                w: 600,
+                h: 500,
+            },
+            is_minimized: false,
+        };
+        let child = WindowPool {
+            window_id: 11,
+            target_path: "/Desktop/a/b".into(),
+            bounds: Rect {
+                x: 300,
+                y: 200,
+                w: 300,
+                h: 300,
+            },
+            is_minimized: false,
+        };
+        w.sync_pools(vec![parent.clone(), child.clone()], w.pools[0].bounds);
+        let fish = &mut w.fish[0];
+        fish.current_container = child.target_path.clone();
+        fish.depth = 2;
+        fish.owner_window_id = child.window_id;
+        fish.dormant = false;
+        (fish.screen_x, fish.screen_y) = (550., 300.);
+        let mut smaller = child;
+        smaller.bounds.w = 200;
+        w.sync_pools(vec![parent.clone(), smaller], w.pools[0].bounds);
+        assert_eq!(w.fish[0].current_container, parent.target_path);
+        assert_eq!(w.fish[0].depth, 1);
+        assert_eq!(w.fish[0].owner_window_id, parent.window_id);
+        assert_eq!((w.fish[0].screen_x, w.fish[0].screen_y), (550., 300.));
+        assert!(w.fish[0].vx > 0.);
+    }
+
+    #[test]
+    fn shrinking_a_nested_folder_with_no_open_parent_keeps_the_fish_dormant() {
+        let mut w = world();
+        w.fish.truncate(1);
+        let child = pool(11, "/Desktop/a/b", 300);
+        w.sync_pools(vec![child.clone()], w.pools[0].bounds);
+        let fish = &mut w.fish[0];
+        fish.current_container = child.target_path.clone();
+        fish.depth = 2;
+        fish.owner_window_id = child.window_id;
+        fish.dormant = false;
+        (fish.screen_x, fish.screen_y) = (550., 250.);
+        let mut smaller = child;
+        smaller.bounds.w = 200;
+        w.sync_pools(vec![smaller], w.pools[0].bounds);
+        assert_eq!(w.fish[0].current_container, Path::new("/Desktop/a"));
+        assert_eq!(w.fish[0].depth, 1);
+        assert_eq!(w.fish[0].owner_window_id, u64::MAX);
+        assert!(w.fish[0].dormant);
+        assert_eq!((w.fish[0].screen_x, w.fish[0].screen_y), (550., 250.));
+    }
+
+    #[test]
+    fn dragging_the_left_border_inward_ejects_without_translating_the_fish() {
+        let mut w = world();
+        w.fish.truncate(1);
+        let folder = pool(10, "/Desktop/HoCa", 100);
+        w.sync_pools(vec![folder.clone()], w.pools[0].bounds);
+        let fish = &mut w.fish[0];
+        fish.current_container = folder.target_path.clone();
+        fish.depth = 1;
+        fish.owner_window_id = folder.window_id;
+        fish.dormant = false;
+        (fish.screen_x, fish.screen_y) = (120., 250.);
+        let mut smaller = folder;
+        smaller.bounds.x = 150;
+        smaller.bounds.w = 250;
+        w.sync_pools(vec![smaller], w.pools[0].bounds);
+        assert_eq!(w.fish[0].depth, 0);
+        assert_eq!((w.fish[0].screen_x, w.fish[0].screen_y), (120., 250.));
+        assert!(w.fish[0].vx < 0.);
+    }
+
+    #[test]
     fn portal_layout_and_probability_are_deterministic() {
         let mut w = quiet_world();
         w.set_containers(vec![
@@ -2356,7 +2583,7 @@ mod tests {
             Some(&home),
         );
         let fish = &mut w.fish[0];
-        (fish.screen_x, fish.screen_y) = (pool.bounds.x as f32 + 2., pool.bounds.center().1);
+        (fish.screen_x, fish.screen_y) = (pool.bounds.x as f32 + 12., pool.bounds.y as f32 + 12.);
         fish.transition_cooldown = 0.;
         fish.vx = 0.;
         fish.vy = 0.;
@@ -2482,8 +2709,8 @@ mod tests {
         let b = pool(11, "/Desktop/a/b", 600);
         w.sync_pools(vec![a.clone(), b.clone()], w.pools[0].bounds);
         w.advance_offscreen(0., 12, &mut StepRng::new(0, 0));
-        w.fish[0].screen_x = b.bounds.x as f32;
-        w.fish[0].screen_y = b.bounds.center().1;
+        w.fish[0].screen_x = (b.bounds.x + 12) as f32;
+        w.fish[0].screen_y = (b.bounds.y + 12) as f32;
         w.fish[0].transition_cooldown = 0.;
         w.fish[0].habitat_goal = HabitatGoal::AscendToDesktop;
         w.step_with_rng(0., 12, (-1000., -1000.), &mut StepRng::new(0, 0));

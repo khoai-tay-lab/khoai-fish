@@ -65,6 +65,117 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     }
 }
 
+fn workarea_rect(values: &[u32], workspace: usize, screen: Rect) -> Rect {
+    let offset = workspace.saturating_mul(4);
+    let Some(chunk) = values.get(offset..offset.saturating_add(4)) else {
+        return screen;
+    };
+    let candidate = Rect {
+        x: chunk[0] as i32,
+        y: chunk[1] as i32,
+        w: chunk[2].min(i32::MAX as u32) as i32,
+        h: chunk[3].min(i32::MAX as u32) as i32,
+    };
+    intersection(candidate, screen).unwrap_or(screen)
+}
+
+fn strut_rects(values: &[u32], screen: Rect) -> Vec<Rect> {
+    if values.len() < 12 {
+        return Vec::new();
+    }
+    let [left, right, top, bottom] =
+        [values[0], values[1], values[2], values[3]].map(|n| n.min(i32::MAX as u32) as i32);
+    let end_x = screen.x + screen.w;
+    let end_y = screen.y + screen.h;
+    let candidates = [
+        Rect {
+            x: screen.x,
+            y: values[4] as i32,
+            w: left,
+            h: (values[5] as i32)
+                .saturating_sub(values[4] as i32)
+                .saturating_add(1),
+        },
+        Rect {
+            x: end_x - right,
+            y: values[6] as i32,
+            w: right,
+            h: (values[7] as i32)
+                .saturating_sub(values[6] as i32)
+                .saturating_add(1),
+        },
+        Rect {
+            x: values[8] as i32,
+            y: screen.y,
+            w: (values[9] as i32)
+                .saturating_sub(values[8] as i32)
+                .saturating_add(1),
+            h: top,
+        },
+        Rect {
+            x: values[10] as i32,
+            y: end_y - bottom,
+            w: (values[11] as i32)
+                .saturating_sub(values[10] as i32)
+                .saturating_add(1),
+            h: bottom,
+        },
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|r| intersection(r, screen))
+        .collect()
+}
+
+fn largest_unblocked_rect(work: Rect, blockers: &[Rect]) -> Rect {
+    let mut free = vec![work];
+    for &blocker in blockers {
+        let mut next = Vec::new();
+        for rect in free {
+            if let Some(hit) = intersection(rect, blocker) {
+                let right = rect.x + rect.w;
+                let bottom = rect.y + rect.h;
+                next.extend(
+                    [
+                        Rect {
+                            x: rect.x,
+                            y: rect.y,
+                            w: rect.w,
+                            h: hit.y - rect.y,
+                        },
+                        Rect {
+                            x: rect.x,
+                            y: hit.y + hit.h,
+                            w: rect.w,
+                            h: bottom - hit.y - hit.h,
+                        },
+                        Rect {
+                            x: rect.x,
+                            y: hit.y,
+                            w: hit.x - rect.x,
+                            h: hit.h,
+                        },
+                        Rect {
+                            x: hit.x + hit.w,
+                            y: hit.y,
+                            w: right - hit.x - hit.w,
+                            h: hit.h,
+                        },
+                    ]
+                    .into_iter()
+                    .filter(|r| r.w > 0 && r.h > 0),
+                );
+            } else {
+                next.push(rect);
+            }
+        }
+        free = next;
+    }
+    free.into_iter()
+        .max_by_key(|r| i64::from(r.w) * i64::from(r.h))
+        .unwrap_or(work)
+}
+
 fn padded_dirty(screen: Rect, rect: Rect) -> Option<Rect> {
     intersection(
         screen,
@@ -252,6 +363,9 @@ struct WindowAtoms {
     window_type: u32,
     normal: u32,
     desktop: u32,
+    dock: u32,
+    strut_partial: u32,
+    workarea: u32,
     state: u32,
     hidden: u32,
     frame_extents: u32,
@@ -414,6 +528,7 @@ pub struct LinuxOverlay {
     window_dirty: bool,
     resize_pending: bool,
     bounds: Rect,
+    desktop_work_rect: Rect,
     client_atom: u32,
     client_list_atom: u32,
     name_atom: u32,
@@ -712,6 +827,9 @@ impl LinuxOverlay {
             window_type: atom(b"_NET_WM_WINDOW_TYPE")?,
             normal: atom(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
             desktop: atom(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
+            dock: atom(b"_NET_WM_WINDOW_TYPE_DOCK")?,
+            strut_partial: atom(b"_NET_WM_STRUT_PARTIAL")?,
+            workarea: atom(b"_NET_WORKAREA")?,
             state: atom(b"_NET_WM_STATE")?,
             hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
             frame_extents: atom(b"_NET_FRAME_EXTENTS")?,
@@ -747,6 +865,7 @@ impl LinuxOverlay {
             window_dirty: true,
             resize_pending: false,
             bounds,
+            desktop_work_rect: bounds,
             client_atom,
             client_list_atom,
             name_atom,
@@ -1471,6 +1590,10 @@ impl LinuxOverlay {
         !self.prev_dirty_rects.is_empty()
     }
 
+    pub fn desktop_work_rect(&self) -> Rect {
+        self.desktop_work_rect
+    }
+
     pub fn set_debug_windows(&mut self, enabled: bool) {
         self.debug_windows = enabled;
         self.debug_lines.borrow_mut().clear();
@@ -1878,8 +2001,12 @@ impl WindowTracker for LinuxOverlay {
             )?
             .first()
             .copied();
+        let workarea =
+            self.property32(self.root, self.window_atoms.workarea, AtomEnum::CARDINAL)?;
+        let base_work_rect = workarea_rect(&workarea, workspace.unwrap_or(0) as usize, self.bounds);
         let mut pools = Vec::new();
         let mut stacking = Vec::new();
+        let mut panel_rects = Vec::new();
         for (z, candidate) in candidates.into_iter().enumerate() {
             let inspected =
                 self.inspect_window(candidate.window, Some(candidate.frame), workspace, desktop);
@@ -1892,6 +2019,17 @@ impl WindowTracker for LinuxOverlay {
             }
             match inspected {
                 Ok(Some((window, pool))) => {
+                    let id = window.window_id as u32;
+                    let types = self
+                        .property32(id, self.window_atoms.window_type, AtomEnum::ATOM)
+                        .unwrap_or_default();
+                    let strut = self
+                        .property32(id, self.window_atoms.strut_partial, AtomEnum::CARDINAL)
+                        .unwrap_or_default();
+                    if types.contains(&self.window_atoms.dock) {
+                        panel_rects.push(window.bounds);
+                    }
+                    panel_rects.extend(strut_rects(&strut, self.bounds));
                     stacking.push(window);
                     pools.extend(pool);
                 }
@@ -1905,6 +2043,7 @@ impl WindowTracker for LinuxOverlay {
                 }
             }
         }
+        self.desktop_work_rect = largest_unblocked_rect(base_work_rect, &panel_rects);
         self.stacking = stacking;
         if self.window_dirty {
             self.conn.configure_window(
@@ -2464,6 +2603,44 @@ impl FileWatcher for DesktopWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workarea_and_bottom_panel_strut_keep_desktop_above_taskbar() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let work = workarea_rect(&[0, 0, 1920, 1080, 0, 0, 1920, 1040], 1, screen);
+        assert_eq!(
+            work,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040
+            }
+        );
+        let mut strut = [0; 12];
+        strut[3] = 60;
+        strut[10] = 0;
+        strut[11] = 1919;
+        let free = largest_unblocked_rect(screen, &strut_rects(&strut, screen));
+        assert_eq!(
+            free,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1020
+            }
+        );
+        assert_eq!(
+            largest_unblocked_rect(work, &strut_rects(&strut, screen)),
+            free
+        );
+    }
 
     #[test]
     fn left_button_is_observed_without_grabbing() {

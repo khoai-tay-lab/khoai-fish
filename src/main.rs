@@ -136,6 +136,7 @@ fn run() -> platform::Result<()> {
             let pools = overlay.windows(&desktop, &world.containers)?;
             let new_active = overlay.active_path()?;
             world.sync_pools(pools, overlay.bounds());
+            world.set_desktop_work_rect(overlay.desktop_work_rect());
             world.sync_visibility(overlay.stacking());
             if new_active != active {
                 if let Some(p) = &new_active {

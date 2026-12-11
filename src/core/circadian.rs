@@ -28,6 +28,18 @@ pub fn decision_tick_rate(crowding: f32) -> f32 {
     crowding.clamp(1., 4.)
 }
 
+pub fn ascent_probability(active: bool, depth: u32) -> f32 {
+    if depth == 0 {
+        return 0.;
+    }
+    let (base, cap) = if active {
+        (0.70_f32, 0.92_f32)
+    } else {
+        (0.20, 0.60)
+    };
+    (base + 0.12 * depth.saturating_sub(1) as f32).min(cap)
+}
+
 pub fn choose_habitat_goal_with_crowding(
     active: bool,
     depth: u32,
@@ -43,13 +55,15 @@ pub fn choose_habitat_goal_with_crowding(
             }
         }
         (true, false) => {
-            let ascend = 0.8 * crowding;
-            let dive = 0.1 * crowding;
-            let total = ascend + 0.1 + dive;
+            let base = ascent_probability(active, depth);
+            let ascend = base * crowding.max(1.);
+            let stay = (1. - base) * 0.5;
+            let dive = (1. - base) * 0.5 * crowding.max(1.);
+            let total = ascend + stay + dive;
             let draw = roll * total;
             if draw < ascend {
                 HabitatGoal::AscendToDesktop
-            } else if draw < ascend + 0.1 {
+            } else if draw < ascend + stay {
                 HabitatGoal::Stay
             } else {
                 HabitatGoal::DiveToChild
@@ -63,13 +77,15 @@ pub fn choose_habitat_goal_with_crowding(
             }
         }
         (false, false) => {
-            let ascend = 0.15 * (crowding - 1.).max(0.);
-            let dive = 0.15 * crowding;
-            let total = ascend + 0.85 + dive;
+            let base = ascent_probability(active, depth);
+            let ascend = base * crowding.max(1.);
+            let stay = (1. - base) * 0.85;
+            let dive = (1. - base) * 0.15 * crowding.max(1.);
+            let total = ascend + stay + dive;
             let draw = roll * total;
             if draw < ascend {
                 HabitatGoal::AscendToDesktop
-            } else if draw < ascend + 0.85 {
+            } else if draw < ascend + stay {
                 HabitatGoal::Stay
             } else {
                 HabitatGoal::DiveToChild
@@ -86,6 +102,31 @@ mod tests {
             assert!((dive_probability(0.4, d) - 0.4 / 2_f32.powi(d as i32)).abs() < 1e-7);
         }
         assert_eq!(dive_probability(0.4, u32::MAX), 0.);
+    }
+    #[test]
+    fn parent_ascent_scales_with_depth_and_crowding() {
+        assert_eq!(ascent_probability(true, 0), 0.);
+        for (depth, active, idle) in [
+            (1, 0.70, 0.20),
+            (2, 0.82, 0.32),
+            (3, 0.92, 0.44),
+            (5, 0.92, 0.60),
+        ] {
+            assert!((ascent_probability(true, depth) - active).abs() < 1e-6);
+            assert!((ascent_probability(false, depth) - idle).abs() < 1e-6);
+        }
+        assert_eq!(
+            choose_habitat_goal_with_crowding(false, 1, 0.19, 1.),
+            HabitatGoal::AscendToDesktop
+        );
+        assert_eq!(
+            choose_habitat_goal_with_crowding(false, 1, 0.21, 1.),
+            HabitatGoal::Stay
+        );
+        assert_eq!(
+            choose_habitat_goal_with_crowding(false, 3, 0.50, 4.),
+            HabitatGoal::AscendToDesktop
+        );
     }
     #[test]
     fn hours_wrap() {
@@ -124,7 +165,7 @@ mod tests {
                         == HabitatGoal::AscendToDesktop
                 )
                 .count(),
-            8_000
+            8_200
         );
         assert_eq!(
             rolls
@@ -153,7 +194,7 @@ mod tests {
                         == HabitatGoal::Stay
                 )
                 .count(),
-            8_500
+            5_780
         );
     }
 
@@ -173,8 +214,8 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(migrants(1.), 1_500);
-        assert!(migrants(4.) > 5_000);
+        assert_eq!(migrants(1.), 4_220);
+        assert!(migrants(4.) > 6_000);
         assert!(rolls.clone().any(|roll| {
             choose_habitat_goal_with_crowding(false, 2, roll, 4.) == HabitatGoal::AscendToDesktop
         }));
