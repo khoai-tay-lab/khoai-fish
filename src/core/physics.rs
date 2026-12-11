@@ -189,6 +189,17 @@ pub fn steer_to_exit(f: &mut Fish, bounds: Rect, dt: f32) {
     f.vy += (y - f.screen_y) / length * 40. * dt;
 }
 
+pub fn update_food(food: &mut Food, dt: f32) {
+    if dt <= 0. {
+        return;
+    }
+    food.vx *= 0.96;
+    food.vy += 190. * dt;
+    food.x += food.vx * dt;
+    food.y += food.vy * dt;
+    food.age += dt;
+}
+
 pub fn at_exit(f: &Fish, r: Rect) -> bool {
     (f.screen_x <= r.x as f32 + 12. && (f.screen_y - r.center().1).abs() <= 24.)
         || (f.screen_y <= r.y as f32 + 12. && (f.screen_x - r.center().0).abs() <= 24.)
@@ -197,6 +208,27 @@ pub fn at_exit(f: &Fish, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn food_launch_rises_then_falls_with_drag() {
+        let mut food = Food {
+            x: 100.,
+            y: 100.,
+            vx: 50.,
+            vy: -150.,
+            owner_window_id: 0,
+            age: 0.,
+        };
+        update_food(&mut food, 0.1);
+        assert!((food.vx - 48.).abs() < 1e-5);
+        assert!((food.vy + 131.).abs() < 1e-5);
+        assert!(food.x > 100. && food.y < 100.);
+        for _ in 0..20 {
+            update_food(&mut food, 0.1);
+        }
+        assert!(food.vy > 0.);
+        assert!(food.vx < 48.);
+        assert!(food.y > 100.);
+    }
     #[test]
     fn connections_are_transitive_but_desktop_is_not_a_bridge() {
         let pool = |id, x| WindowPool {

@@ -85,9 +85,10 @@ defensive zero-alpha pass.
 - Fish appear only on exposed Desktop wallpaper and inside supported file
   manager panes. Desktop fish are clipped behind every visible application;
   folder fish are clipped to their pane and behind higher windows in the stack.
-- Middle-click drops food only on exposed Desktop water or an unobstructed file
-  manager pane. The overlay input shape stays empty, so all clicks reach the
-  Desktop and applications below it.
+- Two left-clicks within 400 ms and 16 pixels on exposed aquarium background
+  launch five food pellets. Further clicks launch one pellet each until 1.8
+  seconds of inactivity. Desktop icon and other-app clicks cancel feeding.
+  The overlay input shape stays empty, so all clicks reach the underlying app.
 - Fish avoid the cursor, flock, chase and eat falling food, and bounce at screen
   boundaries. Food expires after 20 seconds and is capped at 256 pellets.
 
@@ -123,6 +124,9 @@ pane bounds or child list. The inventory
 reports an error above 10,000 nodes; symlink directories are not traversed.
 The Desktop is depth zero, its direct children depth one, and nodes beyond depth
 four are excluded. Filesystem inventory changes are coalesced for one second.
+File manager item hitboxes use a synthetic grid because X11 does not expose
+positions of icons drawn inside GTK file views. Feeding hit tests exclude those
+known hitboxes; actual icon positions can differ. Clicks always pass through.
 
 `notify` watches individual directories through depth three, detecting children
 through depth four. Watch registrations follow new and renamed directories. A separate nonblocking inotify

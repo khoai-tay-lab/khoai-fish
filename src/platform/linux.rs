@@ -149,8 +149,8 @@ fn drawing_position(bounds: Rect, x: f32, y: f32) -> Option<(i16, i16)> {
     Some((x.clamp(0., max_x) as i16, y.clamp(0., max_y) as i16))
 }
 
-fn drops_food(button: u32) -> bool {
-    button == 2
+fn observes_feeding_click(button: u32) -> bool {
+    button == 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -731,8 +731,10 @@ impl OverlayRenderer for LinuxOverlay {
         input.cursor = (p.root_x as f32, p.root_y as f32);
         while let Some(e) = self.conn.poll_for_event()? {
             match e {
-                Event::XinputRawButtonPress(e) if drops_food(e.detail) => {
-                    input.clicks.push(input.cursor)
+                Event::XinputRawButtonPress(e) if observes_feeding_click(e.detail) => {
+                    let pointer = self.conn.query_pointer(self.root)?.reply()?;
+                    input.cursor = (pointer.root_x as f32, pointer.root_y as f32);
+                    input.clicks.push((input.cursor.0, input.cursor.1, e.time))
                 }
                 Event::DestroyNotify(e) if e.window == self.window => input.quit = true,
                 Event::Error(e) => return Err(format!("X11 protocol error: {e:?}").into()),
@@ -1684,12 +1686,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_middle_button_drops_food() {
-        assert!(!drops_food(1));
-        assert!(drops_food(2));
-        assert!(!drops_food(3));
-        assert!(!drops_food(4));
-        assert!(!drops_food(5));
+    fn left_button_is_observed_without_grabbing() {
+        assert!(observes_feeding_click(1));
+        assert!(!observes_feeding_click(2));
+        assert!(!observes_feeding_click(3));
     }
 
     #[test]

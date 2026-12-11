@@ -7,7 +7,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 pub struct Input {
     pub cursor: (f32, f32),
-    pub clicks: Vec<(f32, f32)>,
+    pub clicks: Vec<(f32, f32, u32)>,
     pub quit: bool,
 }
 pub enum FileEvent {

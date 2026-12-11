@@ -91,8 +91,10 @@ fn run() -> platform::Result<()> {
     let mut last_scan = previous;
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
-        let dt = start.duration_since(previous).as_secs_f32().min(0.1);
+        let elapsed = start.duration_since(previous).as_secs_f32();
+        let dt = elapsed.min(0.1);
         previous = start;
+        world.advance_feeding(elapsed);
         let input = overlay.input()?;
         if input.quit {
             break;
@@ -130,8 +132,8 @@ fn run() -> platform::Result<()> {
                 active = new_active;
             }
         }
-        for (x, y) in input.clicks {
-            world.feed(x, y);
+        for (x, y, time) in input.clicks {
+            world.handle_click(x, y, time);
         }
         world.step(dt, circadian::current_local_hour(), input.cursor);
         overlay.render(&world)?;

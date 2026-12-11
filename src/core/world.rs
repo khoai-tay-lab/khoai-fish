@@ -6,6 +6,10 @@ use std::{
 };
 
 pub const MAX_CONTAINER_DEPTH: u32 = 4;
+const DOUBLE_CLICK_MS: u32 = 400;
+const FEEDING_IDLE_MS: u32 = 1800;
+const FEEDING_IDLE_SECONDS: f32 = 1.8;
+const FEEDING_BURST: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Portal {
@@ -166,6 +170,11 @@ fn container_parent(path: &Path, root: &Path, home: Option<&Path>) -> PathBuf {
 pub struct World {
     pub fish: Vec<Fish>,
     pub food: Vec<Food>,
+    pub feeding_mode: bool,
+    pub feeding_timeout: f32,
+    last_bg_click_time: Option<u32>,
+    last_bg_click_pos: Option<(f32, f32)>,
+    last_mode_click_time: Option<u32>,
     pub pools: Vec<WindowPool>,
     pub species: Vec<Species>,
     pub config: Config,
@@ -231,6 +240,11 @@ impl World {
         Ok(Self {
             fish,
             food: vec![],
+            feeding_mode: false,
+            feeding_timeout: 0.,
+            last_bg_click_time: None,
+            last_bg_click_pos: None,
+            last_mode_click_time: None,
             pools: vec![WindowPool {
                 window_id: 0,
                 target_path: desktop,
@@ -455,6 +469,83 @@ impl World {
         blocked
     }
 
+    fn reset_feeding_mode(&mut self) {
+        self.feeding_mode = false;
+        self.feeding_timeout = 0.;
+        self.last_bg_click_time = None;
+        self.last_bg_click_pos = None;
+        self.last_mode_click_time = None;
+    }
+
+    fn background_pool(&self, x: f32, y: f32) -> Option<u64> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let pool = self.pools.iter().rev().find(|pool| {
+            !pool.is_minimized
+                && self
+                    .visible_regions(pool.window_id)
+                    .iter()
+                    .any(|&region| covers(region, x, y))
+        })?;
+        if self
+            .portals
+            .get(&pool.window_id)
+            .is_some_and(|portals| portals.iter().any(|portal| portal.bounds.contains(x, y)))
+        {
+            return None;
+        }
+        Some(pool.window_id)
+    }
+
+    pub fn handle_click(&mut self, x: f32, y: f32, time: u32) {
+        if self.background_pool(x, y).is_none() {
+            self.reset_feeding_mode();
+            return;
+        }
+        if self.feeding_mode
+            && self
+                .last_mode_click_time
+                .is_some_and(|last| time.wrapping_sub(last) > FEEDING_IDLE_MS)
+        {
+            self.reset_feeding_mode();
+        }
+        if self.feeding_mode {
+            self.last_mode_click_time = Some(time);
+            self.feeding_timeout = FEEDING_IDLE_SECONDS;
+            self.feed(x, y);
+            return;
+        }
+        let double_click = self.last_bg_click_time.is_some_and(|last| {
+            time.wrapping_sub(last) <= DOUBLE_CLICK_MS
+                && self
+                    .last_bg_click_pos
+                    .is_some_and(|(old_x, old_y)| (x - old_x).hypot(y - old_y) < 16.)
+        });
+        if double_click {
+            self.feeding_mode = true;
+            self.feeding_timeout = FEEDING_IDLE_SECONDS;
+            self.last_mode_click_time = Some(time);
+            self.last_bg_click_time = None;
+            self.last_bg_click_pos = None;
+            for _ in 0..FEEDING_BURST {
+                self.feed(x, y);
+            }
+        } else {
+            self.last_bg_click_time = Some(time);
+            self.last_bg_click_pos = Some((x, y));
+        }
+    }
+
+    pub fn advance_feeding(&mut self, elapsed: f32) {
+        if self.feeding_mode {
+            self.feeding_timeout = (self.feeding_timeout - elapsed.max(0.)).max(0.);
+            if self.feeding_timeout == 0. {
+                self.reset_feeding_mode();
+            }
+        }
+    }
+
     pub fn feed(&mut self, x: f32, y: f32) {
         if self.food.len() >= 256 {
             return;
@@ -466,10 +557,12 @@ impl World {
                     .iter()
                     .any(|&r| covers(r, x, y))
         }) {
+            let mut rng = rand::thread_rng();
             self.food.push(Food {
                 x,
                 y,
-                vy: 18.,
+                vx: rng.gen_range(-75.0..75.0),
+                vy: rng.gen_range(-170.0..-110.0),
                 owner_window_id: p.window_id,
                 age: 0.,
             });
@@ -749,8 +842,7 @@ impl World {
             });
         }
         for p in &mut self.food {
-            p.y += p.vy * dt;
-            p.age += dt;
+            physics::update_food(p, dt);
         }
         self.food.retain(|f| {
             f.age < 20.
@@ -943,6 +1035,71 @@ mod tests {
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
         assert_eq!(w.fish[0].depth, 0);
         assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
+    }
+
+    #[test]
+    fn background_double_click_feeds_and_icon_or_app_click_resets_mode() {
+        let mut w = quiet_world();
+        w.set_containers(vec!["/Desktop/icon".into()]);
+        w.handle_click(500., 500., 1000);
+        assert!(w.food.is_empty());
+        assert!(!w.feeding_mode);
+        w.handle_click(505., 505., 1300);
+        assert!(w.feeding_mode);
+        assert_eq!(w.food.len(), FEEDING_BURST);
+        assert!(w.food.iter().all(|food| {
+            (-75.0..75.0).contains(&food.vx) && (-170.0..-110.0).contains(&food.vy)
+        }));
+        w.handle_click(550., 550., 1400);
+        assert_eq!(w.food.len(), FEEDING_BURST + 1);
+        w.handle_click(48., 48., 1500);
+        assert!(!w.feeding_mode);
+        assert_eq!(w.food.len(), FEEDING_BURST + 1);
+        w.handle_click(500., 500., 1600);
+        w.handle_click(500., 500., 2001);
+        assert!(!w.feeding_mode);
+        w.handle_click(500., 500., 2200);
+        assert!(w.feeding_mode);
+        w.sync_visibility(&[ScreenWindow {
+            window_id: 99,
+            bounds: Rect {
+                x: 450,
+                y: 450,
+                w: 100,
+                h: 100,
+            },
+            is_desktop: false,
+        }]);
+        w.handle_click(500., 500., 2300);
+        assert!(!w.feeding_mode);
+        w.sync_visibility(&[]);
+        w.handle_click(500., 500., 2400);
+        w.handle_click(500., 500., 2600);
+        assert!(w.feeding_mode);
+        w.advance_feeding(1.9);
+        assert!(!w.feeding_mode);
+        assert_eq!(w.feeding_timeout, 0.);
+    }
+
+    #[test]
+    fn file_manager_background_clicks_exclude_known_item_portals() {
+        let mut w = quiet_world();
+        w.set_containers(vec![
+            "/Desktop/folder".into(),
+            "/Desktop/folder/item".into(),
+        ]);
+        let manager = pool(10, "/Desktop/folder", 100);
+        w.sync_pools(vec![manager], w.pools[0].bounds);
+        assert_eq!(w.background_pool(300., 300.), Some(10));
+        let icon = w.portals[&10][0].bounds.center();
+        assert_eq!(w.background_pool(icon.0, icon.1), None);
+        w.handle_click(300., 300., 1000);
+        w.handle_click(300., 300., 1200);
+        assert_eq!(w.food.len(), FEEDING_BURST);
+        assert!(w.food.iter().all(|food| food.owner_window_id == 10));
+        w.handle_click(icon.0, icon.1, 1300);
+        assert!(!w.feeding_mode);
+        assert_eq!(w.food.len(), FEEDING_BURST);
     }
 
     #[test]

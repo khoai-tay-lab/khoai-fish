@@ -72,6 +72,7 @@ pub struct Fish {
 pub struct Food {
     pub x: f32,
     pub y: f32,
+    pub vx: f32,
     pub vy: f32,
     pub owner_window_id: u64,
     pub age: f32,
