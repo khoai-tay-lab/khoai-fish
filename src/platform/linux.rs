@@ -2470,16 +2470,19 @@ pub fn scan_home_directories(home: &Path, desktop: &Path) -> Result<Vec<PathBuf>
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            if path == desktop
-                || entry.file_name().to_string_lossy().starts_with('.')
-                || !entry.file_type()?.is_dir()
-            {
+            if path == desktop || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if !kind.is_dir() && !kind.is_file() {
                 continue;
             }
             if directories.len() >= 10000 {
-                return Err("Home exceeds the 10000 tracked directory limit".into());
+                return Err("Home exceeds the 10000 tracked node limit".into());
             }
-            pending.push((path.clone(), depth + 1));
+            if kind.is_dir() {
+                pending.push((path.clone(), depth + 1));
+            }
             directories.push(path);
         }
     }
@@ -3083,6 +3086,7 @@ mod tests {
         assert!(!directories.contains(&home.join("Projects/a/b/c")));
         assert!(!directories.contains(&desktop));
         assert!(!directories.contains(&home.join(".cache")));
+        assert!(directories.contains(&home.join("notes.txt")));
         std::fs::remove_dir_all(home).unwrap();
     }
 

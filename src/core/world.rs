@@ -153,7 +153,8 @@ fn choose_weighted_child(
     weights: &HashMap<PathBuf, f32>,
     roll: f32,
 ) -> Option<PathBuf> {
-    choose_weighted_child_with_bonus(parent, folders, weights, 1., roll)
+    let candidates: Vec<_> = folders.iter().cloned().collect();
+    choose_weighted_child_with_bonus(parent, &candidates, weights, 1., roll)
 }
 
 fn folder_weight(path: &Path, weights: &HashMap<PathBuf, f32>, preferred_bonus: f32) -> f32 {
@@ -167,14 +168,14 @@ fn folder_weight(path: &Path, weights: &HashMap<PathBuf, f32>, preferred_bonus: 
 
 fn choose_weighted_child_with_bonus(
     parent: &Path,
-    folders: &HashSet<PathBuf>,
+    candidates: &[PathBuf],
     weights: &HashMap<PathBuf, f32>,
     preferred_bonus: f32,
     roll: f32,
 ) -> Option<PathBuf> {
-    let mut children: Vec<_> = folders
+    let mut children: Vec<_> = candidates
         .iter()
-        .filter(|path| path.parent() == Some(parent))
+        .filter(|path| is_visible_child(parent, path))
         .collect();
     children.sort();
     let total: f32 = children
@@ -190,6 +191,17 @@ fn choose_weighted_child_with_bonus(
         draw -= weight;
     }
     None
+}
+
+fn is_visible_child(parent: &Path, path: &Path) -> bool {
+    path.parent() == Some(parent)
+        && path
+            .file_name()
+            .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+}
+
+fn has_visible_child(parent: &Path, candidates: &[PathBuf]) -> bool {
+    candidates.iter().any(|path| is_visible_child(parent, path))
 }
 
 #[cfg(test)]
@@ -492,7 +504,6 @@ pub struct World {
     pub containers: Vec<PathBuf>,
     pub portals: HashMap<u64, Vec<Portal>>,
     desktop_icon_positions: HashMap<PathBuf, (i32, i32)>,
-    folders: HashSet<PathBuf>,
     preferred_weights: HashMap<PathBuf, f32>,
     virtual_home: Option<PathBuf>,
     home_directory: Option<PathBuf>,
@@ -623,7 +634,6 @@ impl World {
             containers: vec![],
             portals: HashMap::new(),
             desktop_icon_positions: HashMap::new(),
-            folders: HashSet::new(),
             preferred_weights: HashMap::new(),
             virtual_home: None,
             home_directory,
@@ -836,7 +846,6 @@ impl World {
         paths.push(RECENT_COLLECTION.into());
         paths.sort();
         paths.dedup();
-        self.folders = paths.iter().filter(|p| p.is_dir()).cloned().collect();
         if self.containers == paths {
             return;
         }
@@ -901,7 +910,7 @@ impl World {
             } else {
                 self.containers
                     .iter()
-                    .filter(|p| p.parent() == Some(pool.target_path.as_path()))
+                    .filter(|p| is_visible_child(&pool.target_path, p))
                     .cloned()
                     .collect()
             };
@@ -1567,11 +1576,20 @@ impl World {
             } else {
                 let count = populations.get(&path).copied().unwrap_or(0);
                 let crowding = circadian::crowding_factor(count, fish.depth);
-                let goal = circadian::choose_habitat_goal_with_crowding(
+                let has_children =
+                    fish.depth < MAX_CONTAINER_DEPTH && has_visible_child(&path, &self.containers);
+                let home_hub = self.home_directory.as_deref() == Some(path.as_path());
+                let goal = circadian::choose_habitat_goal_for_container(
                     active,
                     fish.depth,
                     rng.gen(),
-                    crowding,
+                    if home_hub {
+                        circadian::home_spillover_factor(count)
+                    } else {
+                        crowding
+                    },
+                    has_children,
+                    home_hub,
                 );
                 match goal {
                     HabitatGoal::AscendToDesktop => Some(container_parent(
@@ -1580,25 +1598,13 @@ impl World {
                         self.home_directory.as_deref(),
                         self.virtual_home.is_some(),
                     )),
-                    HabitatGoal::DiveToChild if fish.depth < MAX_CONTAINER_DEPTH => {
-                        choose_weighted_child_with_bonus(
-                            &path,
-                            &self.folders,
-                            &self.preferred_weights,
-                            preferred_bonus,
-                            rng.gen(),
-                        )
-                        .filter(|child| {
-                            let weight =
-                                folder_weight(child, &self.preferred_weights, preferred_bonus);
-                            rng.gen::<f32>()
-                                < encounter_probability(
-                                    self.config.base_dive_probability * weight,
-                                    fish.depth,
-                                    active,
-                                )
-                        })
-                    }
+                    HabitatGoal::DiveToChild if has_children => choose_weighted_child_with_bonus(
+                        &path,
+                        &self.containers,
+                        &self.preferred_weights,
+                        preferred_bonus,
+                        rng.gen(),
+                    ),
                     _ => None,
                 }
             };
@@ -1727,15 +1733,22 @@ impl World {
             let decision_due = f.decision_timer >= circadian::HABITAT_DECISION_INTERVAL;
             if decision_due {
                 f.decision_timer = 0.;
-                f.habitat_goal = circadian::choose_habitat_goal_with_crowding(
+                let has_children = f.depth < MAX_CONTAINER_DEPTH
+                    && has_visible_child(&f.current_container, &self.containers);
+                let home_hub =
+                    self.home_directory.as_deref() == Some(f.current_container.as_path());
+                f.habitat_goal = circadian::choose_habitat_goal_for_container(
                     active,
                     f.depth,
                     rng.gen(),
-                    crowding,
+                    if home_hub {
+                        circadian::home_spillover_factor(count)
+                    } else {
+                        crowding
+                    },
+                    has_children,
+                    home_hub,
                 );
-                if f.depth >= MAX_CONTAINER_DEPTH && f.habitat_goal == HabitatGoal::DiveToChild {
-                    f.habitat_goal = HabitatGoal::Stay;
-                }
             }
             if f.dormant {
                 if f.habitat_goal == HabitatGoal::AscendToDesktop
@@ -1758,7 +1771,7 @@ impl World {
                 {
                     if let Some(child) = choose_weighted_child_with_bonus(
                         &f.current_container,
-                        &self.folders,
+                        &self.containers,
                         &self.preferred_weights,
                         profile.preferred_weight,
                         rng.gen(),
@@ -2314,6 +2327,90 @@ mod tests {
         w.step(1., 12, (-1000., -1000.));
         assert!((w.fish[0].decision_timer - 4.).abs() < 0.001);
         assert!((w.fish[24].decision_timer - 1.).abs() < 0.001);
+    }
+
+    #[test]
+    fn home_spills_into_visible_children_over_repeated_five_minute_periods() {
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let mut w = world();
+        assert_eq!(w.fish.len(), 75);
+        let home = PathBuf::from("/home/test");
+        let children: Vec<_> = [
+            "projects",
+            "Documents",
+            "Downloads",
+            "Pictures",
+            "Videos",
+            "Unity",
+            "notes.txt",
+            ".cache",
+        ]
+        .into_iter()
+        .map(|name| home.join(name))
+        .collect();
+        w.set_virtual_home(Some(home.clone()));
+        w.set_preferred_folders(&[home.join("projects")], &[home.join("Videos")]);
+        w.set_containers(children.clone());
+        assert!(has_visible_child(&home, &w.containers));
+        for fish in &mut w.fish {
+            fish.current_container = home.clone();
+            fish.depth = 1;
+            fish.owner_window_id = u64::MAX;
+            fish.dormant = true;
+            fish.offscreen_migration_timer = -migration_phase(fish.id);
+        }
+        w.sync_visibility(&[ScreenWindow {
+            window_id: 99,
+            bounds: w.pools[0].bounds,
+            is_desktop: false,
+        }]);
+        let mut rng = StdRng::seed_from_u64(42);
+        w.advance_offscreen(10., 23, &mut rng);
+        for period in 0..4 {
+            let hour = if period % 2 == 0 { 23 } else { 12 };
+            for _ in 0..300 {
+                w.advance_offscreen(1., hour, &mut rng);
+            }
+            let in_home = w
+                .fish
+                .iter()
+                .filter(|fish| fish.current_container == home)
+                .count();
+            assert!(
+                in_home < w.fish.len() / 2,
+                "Home held {in_home} fish after period {period}"
+            );
+            assert!(w
+                .fish
+                .iter()
+                .all(|fish| fish.current_container != children[7]));
+        }
+        assert!(w
+            .fish
+            .iter()
+            .any(|fish| fish.current_container == home.join("notes.txt")));
+        let bounds = Rect {
+            x: 100,
+            y: 100,
+            w: 600,
+            h: 400,
+        };
+        w.sync_pools(
+            vec![WindowPool {
+                window_id: 77,
+                target_path: home.clone(),
+                bounds,
+                is_minimized: false,
+            }],
+            w.pools[0].bounds,
+        );
+        assert!(w.portals[&77]
+            .iter()
+            .any(|portal| portal.target == home.join("notes.txt")));
+        assert!(w.portals[&77]
+            .iter()
+            .all(|portal| portal.target != home.join(".cache")));
     }
     fn world() -> World {
         let mut world = World::new(

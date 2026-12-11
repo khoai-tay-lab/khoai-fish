@@ -55,18 +55,21 @@ defensive zero-alpha pass.
 
 ## Behavior
 
-- A fixed population retains its IDs throughout the process. Fish are never
-  cloned; persistence does not imply saving across application restarts.
+- A fixed population retains its IDs. Container membership is saved across
+  restarts without writing fish positions each frame.
 - Local system hours determine activity, including overnight schedules. Start
   is inclusive and end exclusive; equal hours mean active all day.
-- Files and directories are tracked to depth four below the Desktop. Top-level
+- Files and directories are tracked to depth four below the Desktop and inside
+  visible Home entries. Top-level
   portals use GIO icon-position metadata when present and an 84 by 84 hitbox;
   missing positions fall back to a left-column grid. Open folder panes use a
   deterministic grid for their children.
 - Fish choose a habitat goal every 300 seconds, with staggered first decisions.
-  During active hours, 80% of folder residents ascend and 80% of Desktop fish
-  stay. Outside active hours, 85% of Desktop fish seek shelter and 85% of folder
-  residents stay. A fish seeking a child steers toward a visible portal and
+  Desktop fish usually stay during active hours and seek shelter off-hours.
+  Folder fish choose among staying, diving, and ascending using depth-scaled
+  weights. Crowded Home folders favor diving into visible children; the
+  15-second off-screen script uses the same three-way choice. A fish seeking a
+  child steers toward a visible portal and
   retries on contact using `base_dive_probability * 0.5^depth` per second,
   doubled outside active hours and capped at one.
 - Fish entering closed files or folders become dormant. Opening a folder wakes
