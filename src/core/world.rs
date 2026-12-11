@@ -357,25 +357,11 @@ fn random_desktop_point(
     for rect in allowed {
         let size = i64::from(rect.w) * i64::from(rect.h);
         if draw < size {
-            return random_point_in_rect(rect, 4, rng);
+            return random_point_in_rect(rect, 0, rng);
         }
         draw -= size;
     }
     unreachable!()
-}
-
-fn point_near_portal(
-    child: &Path,
-    portals: &[Portal],
-    bounds: Rect,
-    rng: &mut impl Rng,
-) -> Option<(f32, f32)> {
-    let portal = portals.iter().find(|portal| portal.target == child)?;
-    let (x, y) = portal.bounds.center();
-    Some((
-        (x + rng.gen_range(-12.0..12.0)).clamp(bounds.x as f32, (bounds.x + bounds.w) as f32),
-        (y + rng.gen_range(-12.0..12.0)).clamp(bounds.y as f32, (bounds.y + bounds.h) as f32),
-    ))
 }
 
 fn container_depth(path: &Path, root: &Path, home: Option<&Path>) -> u32 {
@@ -1010,6 +996,12 @@ impl World {
     }
 
     fn mark_hidden_fish_dormant(&mut self) {
+        if self.desktop_unseen_duration >= OFFSCREEN_TIMEOUT {
+            for fish in self.fish.iter_mut().filter(|fish| fish.depth == 0) {
+                fish.dormant = true;
+                fish.target_food_id = None;
+            }
+        }
         let visible: HashMap<_, _> = self
             .pools
             .iter()
@@ -1364,20 +1356,8 @@ impl World {
             self.desktop_unseen_duration = 0.;
             if desktop_was_asleep {
                 for fish in self.fish.iter_mut().filter(|fish| fish.depth == 0) {
-                    (fish.screen_x, fish.screen_y) = fish
-                        .last_portal
-                        .as_deref()
-                        .and_then(|child| {
-                            point_near_portal(child, desktop_portals, desktop_swim_rect, rng)
-                        })
-                        .unwrap_or_else(|| {
-                            random_desktop_point(
-                                desktop_regions,
-                                desktop_swim_rect,
-                                desktop_portals,
-                                rng,
-                            )
-                        });
+                    (fish.screen_x, fish.screen_y) =
+                        random_desktop_point(&[], desktop_swim_rect, desktop_portals, rng);
                     let speed = self
                         .species
                         .iter()
@@ -1550,29 +1530,32 @@ impl World {
                 continue;
             };
             let fish = &mut self.fish[index];
-            Self::move_to_with_home(
-                fish,
-                &target,
-                &self.pools,
-                &root,
-                self.home_directory.as_deref(),
-            );
+            if target == root && self.desktop_unseen_duration >= OFFSCREEN_TIMEOUT {
+                fish.current_container = root.clone();
+                fish.depth = 0;
+                fish.owner_window_id = 0;
+                fish.dormant = true;
+                fish.transition_cooldown = 2.;
+                fish.last_portal = None;
+                fish.target_food_id = None;
+            } else {
+                Self::move_to_with_home(
+                    fish,
+                    &target,
+                    &self.pools,
+                    &root,
+                    self.home_directory.as_deref(),
+                );
+            }
             fish.offscreen_migration_timer = -migration_phase(fish.id);
             fish.state = FishState::SwimIdle;
             fish.habitat_goal = HabitatGoal::Stay;
             if target == root {
-                (fish.screen_x, fish.screen_y) =
-                    point_near_portal(&path, desktop_portals, desktop_swim_rect, rng)
-                        .unwrap_or_else(|| {
-                            random_desktop_point(
-                                desktop_regions,
-                                desktop_swim_rect,
-                                desktop_portals,
-                                rng,
-                            )
-                        });
-                fish.last_portal = Some(path.clone());
                 fish.dormant = self.desktop_unseen_duration >= OFFSCREEN_TIMEOUT;
+                if !fish.dormant {
+                    (fish.screen_x, fish.screen_y) =
+                        random_desktop_point(&[], desktop_swim_rect, desktop_portals, rng);
+                }
             } else if let Some(pool) = visible_pools.get(&target) {
                 (fish.screen_x, fish.screen_y) = random_point_in_rect(pool.bounds, 12, rng);
                 fish.owner_window_id = pool.window_id;
@@ -2059,10 +2042,12 @@ mod tests {
             bounds: w.pools[0].bounds,
             is_desktop: false,
         }]);
+        let hidden_position = (w.fish[0].screen_x, w.fish[0].screen_y);
         w.advance_offscreen(15., 12, &mut rng);
         assert_eq!(w.fish[0].current_container, Path::new("/Desktop"));
         assert_eq!(w.fish[0].depth, 0);
         assert!(w.fish[0].dormant);
+        assert_eq!((w.fish[0].screen_x, w.fish[0].screen_y), hidden_position);
         w.sync_visibility(&[]);
         w.advance_offscreen(0., 12, &mut rng);
         let icon = w.portals[&0]
@@ -2071,7 +2056,55 @@ mod tests {
             .unwrap()
             .bounds
             .center();
-        assert!((w.fish[0].screen_x - icon.0).hypot(w.fish[0].screen_y - icon.1) <= 18.);
+        assert!((w.fish[0].screen_x - icon.0).hypot(w.fish[0].screen_y - icon.1) > 18.);
+    }
+    #[test]
+    fn desktop_wake_scatters_all_fish_across_work_area_away_from_home() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut w = world();
+        let home = PathBuf::from("/home/test");
+        w.set_virtual_home(Some(home.clone()));
+        w.set_desktop_work_rect(Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 650,
+        });
+        let icon = w.portals[&0]
+            .iter()
+            .find(|portal| portal.target == home)
+            .unwrap()
+            .bounds;
+        for fish in &mut w.fish {
+            (fish.screen_x, fish.screen_y) = icon.center();
+            fish.last_portal = Some(home.clone());
+        }
+        let screen = w.pools[0].bounds;
+        w.sync_visibility(&[ScreenWindow {
+            window_id: 99,
+            bounds: screen,
+            is_desktop: false,
+        }]);
+        let mut rng = StdRng::seed_from_u64(84);
+        w.advance_offscreen(10., 12, &mut rng);
+        assert!(w.fish.iter().all(|fish| fish.dormant));
+        w.sync_visibility(&[ScreenWindow {
+            window_id: 99,
+            bounds: Rect { w: 900, ..screen },
+            is_desktop: false,
+        }]);
+        w.advance_offscreen(0., 12, &mut rng);
+        assert_eq!(w.desktop_unseen_duration, 0.);
+        let swim = w.desktop_swim_rect();
+        assert!(w.fish.iter().all(|fish| fish.depth == 0
+            && !fish.dormant
+            && swim.contains(fish.screen_x, fish.screen_y)
+            && !covers(icon, fish.screen_x, fish.screen_y)
+            && fish.vx.hypot(fish.vy) > 0.));
+        assert!(w.fish.iter().any(|fish| fish.screen_x < 300.));
+        assert!(w.fish.iter().any(|fish| fish.screen_x > 700.));
+        assert!(w.fish.iter().any(|fish| fish.screen_y < 200.));
+        assert!(w.fish.iter().any(|fish| fish.screen_y > 450.));
     }
     #[test]
     fn desktop_fish_bounce_inside_padded_workarea() {
