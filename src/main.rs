@@ -87,6 +87,7 @@ fn run() -> platform::Result<()> {
             .canonicalize()
             .unwrap_or_else(|_| user_home.clone()),
     );
+    let state_path = user_home.join(".local/state/khoai-fish/state.json");
     let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
         let mut paths = scan_desktop(&desktop)?;
         if let Some(home) = &home {
@@ -95,12 +96,14 @@ fn run() -> platform::Result<()> {
         Ok(paths)
     };
     world.set_containers(scan_containers()?);
+    world.restore_state(&state_path)?;
     let active_frame = Duration::from_secs_f64((1. / world.config.fps as f64).max(0.05));
     let idle_frame = Duration::from_millis(500);
     let mut previous = Instant::now();
     let mut active = None;
     let mut dirty = false;
     let mut last_scan = previous;
+    let mut last_state_save = previous;
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
         let elapsed = start.duration_since(previous).as_secs_f32();
@@ -163,6 +166,10 @@ fn run() -> platform::Result<()> {
             world.step(dt, hour, input.cursor);
             remaining -= dt;
         }
+        if last_state_save.elapsed() >= Duration::from_secs(60) {
+            world.save_state_if_changed(&state_path)?;
+            last_state_save = Instant::now();
+        }
         overlay.render(&world)?;
         let frame = if overlay.has_visible_sprites() || world.needs_active_frame() {
             active_frame
@@ -173,6 +180,7 @@ fn run() -> platform::Result<()> {
             std::thread::sleep(remaining);
         }
     }
+    world.save_state_if_changed(&state_path)?;
     Ok(())
 }
 #[cfg(target_os = "windows")]

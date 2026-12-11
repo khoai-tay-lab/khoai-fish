@@ -1,7 +1,10 @@
 use super::{circadian, physics, types::*};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -34,6 +37,19 @@ pub enum InteractionTarget {
 struct OffscreenState {
     unseen_duration: f32,
     last_bounds: Option<Rect>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FishResidence {
+    id: usize,
+    species_id: usize,
+    current_container: PathBuf,
+    depth: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PopulationState {
+    fish: Vec<FishResidence>,
 }
 pub const STARRED_COLLECTION: &str = "starred:///";
 pub const RECENT_COLLECTION: &str = "recent:///";
@@ -467,6 +483,7 @@ pub struct World {
     offscreen: HashMap<PathBuf, OffscreenState>,
     desktop_unseen_duration: f32,
     desktop_work_rect: Rect,
+    saved_containers: Vec<PathBuf>,
 }
 impl World {
     pub fn new(
@@ -561,7 +578,136 @@ impl World {
             offscreen: HashMap::new(),
             desktop_unseen_duration: 0.,
             desktop_work_rect: bounds,
+            saved_containers: Vec::new(),
         })
+    }
+    pub fn restore_state(&mut self, path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(state) = serde_json::from_slice::<PopulationState>(&bytes) else {
+            return Ok(false);
+        };
+        if state.fish.len() != self.fish.len()
+            || state
+                .fish
+                .iter()
+                .zip(&self.fish)
+                .any(|(saved, fish)| saved.id != fish.id || saved.species_id != fish.species_id)
+        {
+            return Ok(false);
+        }
+        let root = self.pools[0].target_path.clone();
+        let home = self.home_directory.as_deref();
+        let desktop_bounds = self.desktop_swim_rect();
+        let desktop_regions = self.visibility.get(&0).map(Vec::as_slice).unwrap_or(&[]);
+        let desktop_portals = self.portals.get(&0).map(Vec::as_slice).unwrap_or(&[]);
+        let mut rng = rand::thread_rng();
+        self.saved_containers = state
+            .fish
+            .iter()
+            .map(|saved| saved.current_container.clone())
+            .collect();
+        for (fish, saved) in self.fish.iter_mut().zip(state.fish) {
+            let valid = saved.current_container == root || saved.current_container.exists();
+            let target = if valid {
+                saved.current_container
+            } else {
+                root.clone()
+            };
+            fish.current_container = target.clone();
+            let depth = container_depth(&target, &root, home);
+            fish.depth = if saved.depth == depth {
+                saved.depth
+            } else {
+                depth
+            };
+            fish.last_portal = None;
+            fish.target_food_id = None;
+            fish.state = FishState::SwimIdle;
+            fish.transition_cooldown = 2.;
+            fish.offscreen_migration_timer = -migration_phase(fish.id);
+            if target == root {
+                fish.owner_window_id = 0;
+                fish.dormant = false;
+                (fish.screen_x, fish.screen_y) = random_desktop_point(
+                    desktop_regions,
+                    desktop_bounds,
+                    desktop_portals,
+                    &mut rng,
+                );
+            } else if let Some(pool) = self.pools.iter().rev().find(|pool| {
+                pool.target_path == target
+                    && !pool.is_minimized
+                    && self
+                        .visibility
+                        .get(&pool.window_id)
+                        .is_some_and(|regions| !regions.is_empty())
+            }) {
+                fish.owner_window_id = pool.window_id;
+                fish.dormant = false;
+                (fish.screen_x, fish.screen_y) = random_point_in_rect(pool.bounds, 12, &mut rng);
+            } else {
+                fish.owner_window_id = u64::MAX;
+                fish.dormant = true;
+                (fish.screen_x, fish.screen_y) = random_point_in_rect(desktop_bounds, 12, &mut rng);
+                self.offscreen.entry(target).or_default().unseen_duration = OFFSCREEN_TIMEOUT;
+            }
+            let speed = self
+                .species
+                .iter()
+                .find(|species| species.id == fish.species_id)
+                .unwrap()
+                .base_speed
+                * 25.;
+            random_heading(fish, speed, &mut rng);
+        }
+        Ok(true)
+    }
+
+    pub fn save_state_if_changed(
+        &mut self,
+        path: &Path,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if self.saved_containers.len() == self.fish.len()
+            && self
+                .saved_containers
+                .iter()
+                .zip(&self.fish)
+                .all(|(saved, fish)| saved == &fish.current_container)
+        {
+            return Ok(false);
+        }
+        let state = PopulationState {
+            fish: self
+                .fish
+                .iter()
+                .map(|fish| FishResidence {
+                    id: fish.id,
+                    species_id: fish.species_id,
+                    current_container: fish.current_container.clone(),
+                    depth: fish.depth,
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&state)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temporary = path.with_extension("json.tmp");
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        self.saved_containers = state
+            .fish
+            .into_iter()
+            .map(|fish| fish.current_container)
+            .collect();
+        Ok(true)
     }
     pub fn set_desktop_work_rect(&mut self, rect: Rect) {
         let screen = self.pools[0].bounds;
@@ -1805,6 +1951,81 @@ fn transfer_owner_with_home(f: &mut Fish, pools: &[WindowPool], root: &Path, hom
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn atomic_population_state_restores_folders_and_missing_paths_fall_back() {
+        let base = std::env::temp_dir().join(format!(
+            "khoai-fish-state-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let desktop = base.join("Desktop");
+        let folder = desktop.join("Folder");
+        let state_path = base.join("state/state.json");
+        fs::create_dir_all(&folder).unwrap();
+        let make_world = || {
+            World::new(
+                serde_json::from_str(include_str!("../../assets/config.json")).unwrap(),
+                serde_json::from_str(include_str!("../../assets/species.json")).unwrap(),
+                desktop.clone(),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1000,
+                    h: 700,
+                },
+            )
+            .unwrap()
+        };
+        let mut original = make_world();
+        original.set_containers(vec![folder.clone()]);
+        World::move_to_with_home(
+            &mut original.fish[0],
+            &folder,
+            &original.pools,
+            &desktop,
+            None,
+        );
+        assert!(original.save_state_if_changed(&state_path).unwrap());
+        assert!(!original.save_state_if_changed(&state_path).unwrap());
+        assert!(!state_path.with_extension("json.tmp").exists());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["fish"][0]["current_container"],
+            folder.to_str().unwrap()
+        );
+        assert!(saved["fish"][0].get("screen_x").is_none());
+        let mut restored = make_world();
+        assert!(restored.restore_state(&state_path).unwrap());
+        assert_eq!(restored.fish[0].current_container, folder);
+        assert_eq!(restored.fish[0].depth, 1);
+        assert!(restored.fish[0].dormant);
+        let window = WindowPool {
+            window_id: 42,
+            target_path: folder.clone(),
+            bounds: Rect {
+                x: 100,
+                y: 80,
+                w: 400,
+                h: 300,
+            },
+            is_minimized: false,
+        };
+        restored.sync_pools(vec![window.clone()], restored.pools[0].bounds);
+        restored.advance_offscreen(0., 12, &mut rand::rngs::mock::StepRng::new(0, 0));
+        assert!(!restored.fish[0].dormant);
+        assert_eq!(restored.fish[0].owner_window_id, 42);
+        assert!(window
+            .bounds
+            .contains(restored.fish[0].screen_x, restored.fish[0].screen_y));
+        fs::remove_dir_all(&folder).unwrap();
+        let mut missing = make_world();
+        assert!(missing.restore_state(&state_path).unwrap());
+        assert_eq!(missing.fish[0].current_container, desktop);
+        assert_eq!(missing.fish[0].depth, 0);
+        assert!(missing.save_state_if_changed(&state_path).unwrap());
+        fs::remove_dir_all(base).unwrap();
+    }
     #[test]
     fn dormant_off_desktop_fish_ascend_through_real_parents_one_at_a_time() {
         use rand::rngs::mock::StepRng;
