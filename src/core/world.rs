@@ -170,6 +170,7 @@ fn container_parent(path: &Path, root: &Path, home: Option<&Path>) -> PathBuf {
 pub struct World {
     pub fish: Vec<Fish>,
     pub food: Vec<Food>,
+    next_food_id: u64,
     pub feeding_mode: bool,
     pub feeding_timeout: f32,
     last_bg_click_time: Option<u32>,
@@ -234,12 +235,14 @@ impl World {
                     last_portal: None,
                     decision_timer: rng.gen_range(0.0..circadian::HABITAT_DECISION_INTERVAL),
                     habitat_goal: HabitatGoal::Stay,
+                    target_food_id: None,
                 }
             })
             .collect();
         Ok(Self {
             fish,
             food: vec![],
+            next_food_id: 0,
             feeding_mode: false,
             feeding_timeout: 0.,
             last_bg_click_time: None,
@@ -382,13 +385,32 @@ impl World {
                     physics::place_inside(f, new.bounds);
                     f.transition_cooldown = 2.;
                     f.last_portal = None;
+                    f.target_food_id = None;
                 }
                 f.owner_window_id = new.window_id;
                 f.dormant = false;
             } else {
                 f.dormant = true;
+                f.target_food_id = None;
             }
         }
+        self.food.retain_mut(|food| {
+            let Some(id) = food.owner_window_id else {
+                return true;
+            };
+            let Some(next) = pools.iter().find(|pool| {
+                pool.window_id == id
+                    && pool.target_path == food.container_path
+                    && !pool.is_minimized
+            }) else {
+                return false;
+            };
+            if let Some(old) = self.pools.iter().find(|pool| pool.window_id == id) {
+                food.x += (next.bounds.x - old.bounds.x) as f32;
+                food.y += (next.bounds.y - old.bounds.y) as f32;
+            }
+            true
+        });
         self.pools.truncate(1);
         self.pools.append(&mut pools);
         self.rebuild_visibility();
@@ -559,13 +581,16 @@ impl World {
         }) {
             let mut rng = rand::thread_rng();
             self.food.push(Food {
+                id: self.next_food_id,
                 x,
                 y,
                 vx: rng.gen_range(-75.0..75.0),
                 vy: rng.gen_range(-170.0..-110.0),
-                owner_window_id: p.window_id,
+                container_path: p.target_path.clone(),
+                owner_window_id: (p.window_id != 0).then_some(p.window_id),
                 age: 0.,
             });
+            self.next_food_id = self.next_food_id.wrapping_add(1);
         }
     }
     #[cfg(test)]
@@ -593,6 +618,7 @@ impl World {
         }
         f.transition_cooldown = 2.;
         f.last_portal = None;
+        f.target_food_id = None;
     }
     fn emerge_at_parent_portal(f: &mut Fish, child: &Path, portals: &HashMap<u64, Vec<Portal>>) {
         if f.dormant {
@@ -763,6 +789,7 @@ impl World {
                     fish: &peers,
                     food: &self.food,
                     tanks: &connected,
+                    pools: &self.pools,
                 },
                 cursor,
                 self.config.cursor_flee_radius,
@@ -837,7 +864,7 @@ impl World {
                 }
             }
             self.food.retain(|p| {
-                !connected.contains(&p.owner_window_id)
+                !physics::can_access_food(f, p, &connected)
                     || (p.x - f.screen_x).hypot(p.y - f.screen_y) > 14.
             });
         }
@@ -845,12 +872,9 @@ impl World {
             physics::update_food(p, dt);
         }
         self.food.retain(|f| {
-            f.age < 20.
-                && self.pools.iter().any(|p| {
-                    p.window_id == f.owner_window_id
-                        && !p.is_minimized
-                        && p.bounds.contains(f.x, f.y)
-                })
+            f.age < physics::FOOD_LIFETIME
+                && physics::food_bounds(f, &self.pools)
+                    .is_some_and(|bounds| f.y < (bounds.y + bounds.h) as f32)
         });
     }
 }
@@ -884,6 +908,7 @@ fn transfer_owner_with_home(f: &mut Fish, pools: &[WindowPool], root: &Path, hom
     {
         if f.owner_window_id != next.window_id {
             f.last_portal = None;
+            f.target_food_id = None;
         }
         f.owner_window_id = next.window_id;
         f.current_container = next.target_path.clone();
@@ -1096,10 +1121,65 @@ mod tests {
         w.handle_click(300., 300., 1000);
         w.handle_click(300., 300., 1200);
         assert_eq!(w.food.len(), FEEDING_BURST);
-        assert!(w.food.iter().all(|food| food.owner_window_id == 10));
+        assert!(w.food.iter().all(|food| food.owner_window_id == Some(10)));
         w.handle_click(icon.0, icon.1, 1300);
         assert!(!w.feeding_mode);
         assert_eq!(w.food.len(), FEEDING_BURST);
+    }
+
+    #[test]
+    fn folder_food_tracks_its_window_and_despawns_at_the_floor_or_close() {
+        let mut w = quiet_world();
+        let mut folder = pool(10, "/Desktop/folder", 100);
+        w.sync_pools(vec![folder.clone()], w.pools[0].bounds);
+        w.feed(150., 200.);
+        w.feed(50., 50.);
+        assert_eq!(w.food[0].container_path, Path::new("/Desktop/folder"));
+        assert_eq!(w.food[0].owner_window_id, Some(10));
+        assert_eq!(w.food[1].container_path, Path::new("/Desktop"));
+        assert_eq!(w.food[1].owner_window_id, None);
+        let old_x = w.food[0].x;
+        folder.bounds.x += 50;
+        w.sync_pools(vec![folder.clone()], w.pools[0].bounds);
+        assert_eq!(w.food[0].x, old_x + 50.);
+        w.food[0].y = (folder.bounds.y + folder.bounds.h - 1) as f32;
+        w.food[0].vy = 100.;
+        w.step_with_rng(
+            0.1,
+            12,
+            (-1000., -1000.),
+            &mut rand::rngs::mock::StepRng::new(0, 0),
+        );
+        assert!(w.food.iter().all(|food| food.owner_window_id != Some(10)));
+        w.feed(200., 200.);
+        assert!(w.food.iter().any(|food| food.owner_window_id == Some(10)));
+        w.sync_pools(vec![], w.pools[0].bounds);
+        assert!(w.food.iter().all(|food| food.owner_window_id.is_none()));
+    }
+
+    #[test]
+    fn fish_cannot_eat_food_from_another_container_at_the_same_position() {
+        let mut w = quiet_world();
+        w.sync_pools(vec![pool(10, "/Desktop/folder", 100)], w.pools[0].bounds);
+        w.feed(150., 200.);
+        (w.fish[0].screen_x, w.fish[0].screen_y) = (150., 200.);
+        w.step_with_rng(
+            0.,
+            12,
+            (-1000., -1000.),
+            &mut rand::rngs::mock::StepRng::new(0, 0),
+        );
+        assert_eq!(w.food.len(), 1);
+        w.fish[0].owner_window_id = 10;
+        w.fish[0].current_container = "/Desktop/folder".into();
+        w.fish[0].depth = 1;
+        w.step_with_rng(
+            0.,
+            12,
+            (-1000., -1000.),
+            &mut rand::rngs::mock::StepRng::new(0, 0),
+        );
+        assert!(w.food.is_empty());
     }
 
     #[test]
@@ -1416,19 +1496,19 @@ mod tests {
         w.feed(150., 120.); // File manager toolbar.
         assert!(w.food.is_empty());
         w.feed(150., 200.);
-        assert_eq!(w.food.last().unwrap().owner_window_id, 10);
+        assert_eq!(w.food.last().unwrap().owner_window_id, Some(10));
         w.feed(50., 50.);
-        assert_eq!(w.food.last().unwrap().owner_window_id, 0);
+        assert_eq!(w.food.last().unwrap().owner_window_id, None);
         w.sync_visibility(&[desktop, editor, folder]);
         assert_eq!(w.visible_regions(10), &[pool.bounds]);
         w.feed(350., 200.);
-        assert_eq!(w.food.last().unwrap().owner_window_id, 10);
+        assert_eq!(w.food.last().unwrap().owner_window_id, Some(10));
         // Hiding/minimizing the manager removes it from the visible snapshot.
         w.sync_pools(vec![], w.pools[0].bounds);
         w.sync_visibility(&[]);
         assert!(w.visible_regions(10).is_empty());
         w.feed(150., 200.);
-        assert_eq!(w.food.last().unwrap().owner_window_id, 0);
+        assert_eq!(w.food.last().unwrap().owner_window_id, None);
     }
 
     #[test]

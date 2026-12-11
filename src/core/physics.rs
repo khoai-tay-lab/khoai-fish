@@ -1,8 +1,67 @@
 use super::types::*;
+pub const FOOD_LIFETIME: f32 = 20.;
+const FOOD_GRAVITY: f32 = 190.;
+const FORAGE_SPEED_MULTIPLIER: f32 = 1.85;
+
 pub struct Neighbors<'a> {
     pub fish: &'a [Fish],
     pub food: &'a [Food],
     pub tanks: &'a [u64],
+    pub pools: &'a [WindowPool],
+}
+
+pub fn food_bounds(food: &Food, pools: &[WindowPool]) -> Option<Rect> {
+    match food.owner_window_id {
+        None => pools
+            .first()
+            .filter(|pool| pool.window_id == 0 && pool.target_path == food.container_path),
+        Some(id) => pools.iter().find(|pool| {
+            pool.window_id == id && pool.target_path == food.container_path && !pool.is_minimized
+        }),
+    }
+    .map(|pool| pool.bounds)
+}
+
+pub fn can_access_food(fish: &Fish, food: &Food, connected: &[u64]) -> bool {
+    let owner = (fish.owner_window_id != 0).then_some(fish.owner_window_id);
+    (fish.current_container == food.container_path && owner == food.owner_window_id)
+        || (fish.owner_window_id != 0
+            && food
+                .owner_window_id
+                .is_some_and(|id| id != fish.owner_window_id && connected.contains(&id)))
+}
+
+pub fn food_remaining_time(food: &Food, bounds: Rect) -> f32 {
+    let lifetime = (FOOD_LIFETIME - food.age).max(0.);
+    let distance = (bounds.y + bounds.h) as f32 - food.y;
+    if lifetime == 0. || distance <= 0. {
+        return 0.;
+    }
+    let to_bottom =
+        (-food.vy + (food.vy * food.vy + 2. * FOOD_GRAVITY * distance).sqrt()) / FOOD_GRAVITY;
+    lifetime.min(to_bottom)
+}
+
+pub fn food_intercept(
+    fish: &Fish,
+    food: &Food,
+    bounds: Rect,
+    base_speed: f32,
+) -> Option<((f32, f32), f32)> {
+    if !bounds.contains(food.x, food.y) || base_speed <= 0. {
+        return None;
+    }
+    let available = food_remaining_time(food, bounds);
+    if available <= 0. {
+        return None;
+    }
+    let distance = (food.x - fish.screen_x).hypot(food.y - fish.screen_y);
+    let travel = distance / (base_speed * FORAGE_SPEED_MULTIPLIER);
+    if travel > available * 0.9 {
+        return None;
+    }
+    let lead = (travel * 0.6).min(0.5);
+    Some(((food.x + food.vx * lead, food.y + food.vy * lead), travel))
 }
 
 pub fn connected_windows(owner: u64, pools: &[WindowPool]) -> Vec<u64> {
@@ -37,6 +96,7 @@ pub fn steer(
     dt: f32,
 ) {
     if f.state == FishState::Evacuate {
+        f.target_food_id = None;
         f.screen_x += f.vx * dt;
         f.screen_y += f.vy * dt;
         let decay = (-0.6 * dt).exp();
@@ -84,13 +144,35 @@ pub fn steer(
             neighbors
                 .food
                 .iter()
-                .filter(|p| neighbors.tanks.contains(&p.owner_window_id))
-                .min_by(|a, b| {
-                    ((a.x - f.screen_x).powi(2) + (a.y - f.screen_y).powi(2))
-                        .total_cmp(&((b.x - f.screen_x).powi(2) + (b.y - f.screen_y).powi(2)))
+                .filter_map(|food| {
+                    if !can_access_food(f, food, neighbors.tanks) {
+                        return None;
+                    }
+                    let bounds = food_bounds(food, neighbors.pools)?;
+                    let (point, travel) = food_intercept(f, food, bounds, speed)?;
+                    let distance = (food.x - f.screen_x).hypot(food.y - f.screen_y);
+                    let competitors = neighbors
+                        .fish
+                        .iter()
+                        .filter(|peer| {
+                            !peer.dormant
+                                && peer.state == FishState::SeekFood
+                                && neighbors.tanks.contains(&peer.owner_window_id)
+                                && peer.target_food_id == Some(food.id)
+                                && (food.x - peer.screen_x).hypot(food.y - peer.screen_y) < distance
+                        })
+                        .take(3)
+                        .count();
+                    (competitors < 3).then_some((food, point, travel, competitors))
                 })
+                .min_by(|a, b| a.3.cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)))
         })
         .flatten();
+    f.target_food_id = if fleeing {
+        None
+    } else {
+        target.map(|(food, _, _, _)| food.id)
+    };
     if f.state != FishState::Evacuate {
         f.state = if fleeing {
             FishState::FleeCursor
@@ -107,18 +189,18 @@ pub fn steer(
             dx * 8.
         };
         ay += dy * 8.;
-    } else if let Some(p) = target {
-        ax += (p.x - f.screen_x) * 3.;
-        ay += (p.y - f.screen_y) * 3.;
+    } else if let Some((_, (target_x, target_y), _, _)) = target {
+        ax += (target_x - f.screen_x) * 3.;
+        ay += (target_y - f.screen_y) * 3.;
     }
     f.vx += ax * dt;
     f.vy += ay * dt;
     let length = f.vx.hypot(f.vy).max(0.001);
     let cap = speed
-        * if f.state == FishState::SwimIdle {
-            1.
-        } else {
-            2.
+        * match f.state {
+            FishState::SwimIdle => 1.,
+            FishState::SeekFood => FORAGE_SPEED_MULTIPLIER,
+            _ => 2.,
         };
     let desired = length.clamp(speed * 0.4, cap);
     f.vx = f.vx / length * desired;
@@ -194,7 +276,7 @@ pub fn update_food(food: &mut Food, dt: f32) {
         return;
     }
     food.vx *= 0.96;
-    food.vy += 190. * dt;
+    food.vy += FOOD_GRAVITY * dt;
     food.x += food.vx * dt;
     food.y += food.vy * dt;
     food.age += dt;
@@ -208,14 +290,159 @@ pub fn at_exit(f: &Fish, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fish_at(id: usize, x: f32, y: f32, owner: u64, path: &str) -> Fish {
+        Fish {
+            id,
+            species_id: 1,
+            screen_x: x,
+            screen_y: y,
+            vx: 0.,
+            vy: 0.,
+            state: FishState::SwimIdle,
+            owner_window_id: owner,
+            current_container: path.into(),
+            depth: u32::from(owner != 0),
+            dormant: false,
+            transition_cooldown: 0.,
+            last_portal: None,
+            decision_timer: 0.,
+            habitat_goal: HabitatGoal::Stay,
+            target_food_id: None,
+        }
+    }
+
+    fn pellet(id: u64, x: f32, y: f32, owner: Option<u64>, path: &str) -> Food {
+        Food {
+            id,
+            x,
+            y,
+            vx: 20.,
+            vy: 0.,
+            container_path: path.into(),
+            owner_window_id: owner,
+            age: 0.,
+        }
+    }
+
+    #[test]
+    fn food_access_requires_exact_container_or_connected_windows() {
+        let fish = fish_at(0, 100., 100., 10, "/Desktop/a");
+        assert!(can_access_food(
+            &fish,
+            &pellet(1, 120., 100., Some(10), "/Desktop/a"),
+            &[10]
+        ));
+        assert!(!can_access_food(
+            &fish,
+            &pellet(2, 120., 100., Some(10), "/Desktop/b"),
+            &[10]
+        ));
+        assert!(!can_access_food(
+            &fish,
+            &pellet(3, 120., 100., Some(11), "/Desktop/b"),
+            &[10]
+        ));
+        assert!(can_access_food(
+            &fish,
+            &pellet(3, 120., 100., Some(11), "/Desktop/b"),
+            &[10, 11]
+        ));
+        assert!(!can_access_food(
+            &fish,
+            &pellet(4, 120., 100., None, "/Desktop"),
+            &[10, 11]
+        ));
+        let desktop = fish_at(1, 100., 100., 0, "/Desktop");
+        assert!(can_access_food(
+            &desktop,
+            &pellet(4, 120., 100., None, "/Desktop"),
+            &[0]
+        ));
+        assert!(!can_access_food(
+            &desktop,
+            &pellet(1, 120., 100., Some(10), "/Desktop/a"),
+            &[0]
+        ));
+    }
+
+    #[test]
+    fn unreachable_food_is_ignored_and_reachable_food_is_led() {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: 500,
+        };
+        let fish = fish_at(0, 100., 100., 0, "/Desktop");
+        let mut food = pellet(1, 130., 130., None, "/Desktop");
+        food.vy = -100.;
+        let ((target_x, target_y), travel) = food_intercept(&fish, &food, bounds, 30.).unwrap();
+        let lead = (travel * 0.6).min(0.5);
+        assert!((target_x - (food.x + food.vx * lead)).abs() < 1e-5);
+        assert!((target_y - (food.y + food.vy * lead)).abs() < 1e-5);
+        food.x = 480.;
+        food.y = 480.;
+        food.vy = 120.;
+        assert!(food_remaining_time(&food, bounds) < 0.2);
+        assert!(food_intercept(&fish, &food, bounds, 30.).is_none());
+        food.age = 19.95;
+        food.y = 130.;
+        assert!(food_intercept(&fish, &food, bounds, 30.).is_none());
+    }
+
+    #[test]
+    fn three_closer_pursuers_redirect_fish_to_another_pellet() {
+        let pool = WindowPool {
+            window_id: 0,
+            target_path: "/Desktop".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                w: 500,
+                h: 500,
+            },
+            is_minimized: false,
+        };
+        let mut fish = fish_at(0, 50., 100., 0, "/Desktop");
+        let pursuers: Vec<_> = (0..3)
+            .map(|index| {
+                let mut peer = fish_at(index + 1, 110. + index as f32, 100., 0, "/Desktop");
+                peer.state = FishState::SeekFood;
+                peer.target_food_id = Some(1);
+                peer
+            })
+            .collect();
+        let food = [
+            pellet(1, 120., 100., None, "/Desktop"),
+            pellet(2, 140., 100., None, "/Desktop"),
+        ];
+        steer(
+            &mut fish,
+            &Neighbors {
+                fish: &pursuers,
+                food: &food,
+                tanks: &[0],
+                pools: &[pool],
+            },
+            (-1000., -1000.),
+            50.,
+            30.,
+            None,
+            0.1,
+        );
+        assert_eq!(fish.target_food_id, Some(2));
+        assert_eq!(fish.state, FishState::SeekFood);
+    }
     #[test]
     fn food_launch_rises_then_falls_with_drag() {
         let mut food = Food {
+            id: 1,
             x: 100.,
             y: 100.,
             vx: 50.,
             vy: -150.,
-            owner_window_id: 0,
+            container_path: "/Desktop".into(),
+            owner_window_id: None,
             age: 0.,
         };
         update_food(&mut food, 0.1);

@@ -808,7 +808,7 @@ impl OverlayRenderer for LinuxOverlay {
                 p.y,
                 b".o*"[i % 3],
                 0xffffff,
-                world.visible_regions(p.owner_window_id),
+                world.visible_regions(p.owner_window_id.unwrap_or(0)),
             )?;
         }
         self.conn

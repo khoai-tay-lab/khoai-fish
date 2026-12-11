@@ -90,7 +90,10 @@ defensive zero-alpha pass.
   seconds of inactivity. Desktop icon and other-app clicks cancel feeding.
   The overlay input shape stays empty, so all clicks reach the underlying app.
 - Fish avoid the cursor, flock, chase and eat falling food, and bounce at screen
-  boundaries. Food expires after 20 seconds and is capped at 256 pellets.
+  boundaries. Pellets remain in the clicked Desktop or folder window, move with
+  that window, and vanish at its floor, on close, or after 20 seconds. Fish
+  ignore food they cannot reach in time and spread toward less crowded pellets.
+  Food is capped at 256 pellets.
 
 ## Desktop integration limits
 

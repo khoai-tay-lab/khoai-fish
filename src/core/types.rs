@@ -67,14 +67,17 @@ pub struct Fish {
     pub last_portal: Option<PathBuf>,
     pub decision_timer: f32,
     pub habitat_goal: HabitatGoal,
+    pub target_food_id: Option<u64>,
 }
 #[derive(Debug, Clone)]
 pub struct Food {
+    pub id: u64,
     pub x: f32,
     pub y: f32,
     pub vx: f32,
     pub vy: f32,
-    pub owner_window_id: u64,
+    pub container_path: PathBuf,
+    pub owner_window_id: Option<u64>,
     pub age: f32,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
