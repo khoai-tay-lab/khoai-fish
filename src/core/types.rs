@@ -60,6 +60,7 @@ pub struct Fish {
     pub depth: u32,
     pub dormant: bool,
     pub transition_cooldown: f32,
+    pub last_portal: Option<PathBuf>,
 }
 #[derive(Debug, Clone)]
 pub struct Food {
@@ -69,7 +70,7 @@ pub struct Food {
     pub owner_window_id: u64,
     pub age: f32,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowPool {
     pub window_id: u64,
     pub target_path: PathBuf,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::{
     physics,
-    world::{intersection, ScreenWindow},
+    world::{intersection, ScreenWindow, MAX_CONTAINER_DEPTH},
 };
 use notify::{
     event::{AccessKind, AccessMode},
@@ -11,7 +11,9 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     path::Path,
+    process::Command,
     sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
 };
 use x11rb::{
     connection::{Connection, RequestConnection},
@@ -205,6 +207,7 @@ pub struct LinuxOverlay {
     stacking: Vec<ScreenWindow>,
     known_paths: Vec<PathBuf>,
     directories: Vec<PathBuf>,
+    files: Vec<PathBuf>,
     red_mask: u32,
     green_mask: u32,
     blue_mask: u32,
@@ -447,6 +450,7 @@ impl LinuxOverlay {
             stacking: Vec::new(),
             known_paths: Vec::new(),
             directories: Vec::new(),
+            files: Vec::new(),
             red_mask,
             green_mask,
             blue_mask,
@@ -531,16 +535,44 @@ impl LinuxOverlay {
             .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
         Ok(clips)
     }
-    pub fn active_path(&self, pools: &[WindowPool]) -> Result<Option<PathBuf>> {
+    pub fn invalidate_inventory(&mut self) {
+        self.known_paths.clear();
+        self.directories.clear();
+        self.files.clear();
+    }
+
+    pub fn active_path(&self) -> Result<Option<PathBuf>> {
         let reply = self
             .conn
             .get_property(false, self.root, self.active_atom, AtomEnum::WINDOW, 0, 1)?
             .reply()?;
         let id = reply.value32().and_then(|mut v| v.next()).unwrap_or(0);
-        Ok(pools
-            .iter()
-            .find(|p| p.window_id == id as u64)
-            .map(|p| p.target_path.clone()))
+        if id == 0 || id == self.window {
+            return Ok(None);
+        }
+        let read = || -> Result<Option<PathBuf>> {
+            let mut title = self
+                .conn
+                .get_property(false, id, self.name_atom, AtomEnum::ANY, 0, 1024)?
+                .reply()?
+                .value;
+            if title.is_empty() {
+                title = self
+                    .conn
+                    .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)?
+                    .reply()?
+                    .value;
+            }
+            // Files may be opened by editors, which remain occluders rather than tanks.
+            Ok(
+                folder_from_title(&String::from_utf8_lossy(&title), Path::new(""), &self.files)
+                    .filter(|path| self.files.contains(path)),
+            )
+        };
+        match read() {
+            Err(e) if vanished_window(e.as_ref()) => Ok(None),
+            result => result,
+        }
     }
 }
 impl OverlayRenderer for LinuxOverlay {
@@ -1053,6 +1085,7 @@ impl WindowTracker for LinuxOverlay {
                 .filter(|p| p.starts_with(desktop) && p.is_dir())
                 .cloned()
                 .collect();
+            self.files = paths.iter().filter(|p| p.is_file()).cloned().collect();
             self.known_paths = paths.to_vec();
         }
         let clients = self.property32(self.root, self.client_list_atom, AtomEnum::WINDOW)?;
@@ -1152,46 +1185,214 @@ impl Drop for LinuxOverlay {
         let _ = self.conn.flush();
     }
 }
+pub fn scan_desktop(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    let mut nodes = Vec::new();
+    while let Some((directory, depth)) = pending.pop() {
+        if depth >= MAX_CONTAINER_DEPTH {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(e)
+                if directory != root
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if nodes.len() >= 10000 {
+                return Err("Desktop exceeds the 10000 tracked node limit".into());
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                pending.push((path.clone(), depth + 1));
+            }
+            nodes.push(path);
+        }
+    }
+    nodes.sort();
+    Ok(nodes)
+}
+
+pub fn resolve_desktop_path(configured: &str) -> Result<PathBuf> {
+    if configured == "~/Desktop" {
+        if let Ok(output) = Command::new("xdg-user-dir").arg("DESKTOP").output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout);
+                let path = path.trim();
+                if !path.is_empty() && Path::new(path).is_absolute() {
+                    return Ok(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    if let Some(rest) = configured.strip_prefix("~/") {
+        return Ok(PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(rest));
+    }
+    Ok(PathBuf::from(configured))
+}
+
+fn parse_icon_coordinate(value: &str) -> Option<(i32, i32)> {
+    let value = value.trim().trim_matches('"').trim_matches('\'');
+    let (x, y) = value.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+fn parse_gio_icon_positions(output: &str, paths: &[PathBuf]) -> HashMap<PathBuf, (i32, i32)> {
+    let requested: HashSet<_> = paths.iter().collect();
+    let mut current: Option<PathBuf> = None;
+    let mut positions: HashMap<PathBuf, (u8, (i32, i32))> = HashMap::new();
+    for line in output.lines() {
+        if line.starts_with("uri: ") {
+            current = None;
+        } else if let Some(path) = line.strip_prefix("local path: ") {
+            let path = PathBuf::from(path);
+            current = requested.contains(&path).then_some(path);
+        } else if let Some(path) = &current {
+            let attribute = line.trim();
+            let candidates = [
+                ("metadata::desktop-icon-position:", 0),
+                ("metadata::nautilus-icon-position:", 1),
+                ("metadata::nemo-icon-position:", 2),
+            ];
+            for (name, priority) in candidates {
+                if let Some(value) = attribute.strip_prefix(name) {
+                    if let Some(center) = parse_icon_coordinate(value) {
+                        if positions.get(path).is_none_or(|(old, _)| priority < *old) {
+                            positions.insert(path.clone(), (priority, center));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    positions
+        .into_iter()
+        .map(|(path, (_, center))| (path, center))
+        .collect()
+}
+
+fn query_gio_icon_positions(paths: &[PathBuf]) -> HashMap<PathBuf, (i32, i32)> {
+    let mut positions = HashMap::new();
+    for batch in paths.chunks(64) {
+        let output = Command::new("gio")
+            .args(["info", "-a", "metadata::*", "--"])
+            .args(batch)
+            .output();
+        if let Ok(output) = output {
+            positions.extend(parse_gio_icon_positions(
+                &String::from_utf8_lossy(&output.stdout),
+                batch,
+            ));
+        }
+    }
+    positions
+}
+
+pub struct IconPoller {
+    last_poll: Option<Instant>,
+    pending: Option<Receiver<HashMap<PathBuf, (i32, i32)>>>,
+}
+
+impl IconPoller {
+    pub fn new() -> Self {
+        Self {
+            last_poll: None,
+            pending: None,
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        desktop: &Path,
+        nodes: &[PathBuf],
+    ) -> Option<HashMap<PathBuf, (i32, i32)>> {
+        let ready = self
+            .pending
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if ready.is_some() {
+            self.pending = None;
+        }
+        if self.pending.is_none()
+            && self
+                .last_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+        {
+            let paths: Vec<_> = nodes
+                .iter()
+                .filter(|path| path.parent() == Some(desktop))
+                .cloned()
+                .collect();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(query_gio_icon_positions(&paths));
+            });
+            self.pending = Some(receiver);
+            self.last_poll = Some(Instant::now());
+        }
+        ready
+    }
+}
+
 pub struct DesktopWatcher {
-    _watcher: RecommendedWatcher,
+    watcher: RecommendedWatcher,
     rx: Receiver<notify::Result<notify::Event>>,
     opens: inotify::Inotify,
-    directories: std::collections::HashMap<inotify::WatchDescriptor, PathBuf>,
+    directories: HashMap<inotify::WatchDescriptor, PathBuf>,
+    root: PathBuf,
 }
 impl DesktopWatcher {
     pub fn new(path: &Path) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(move |event| {
+        let watcher = notify::recommended_watcher(move |event| {
             let _ = tx.send(event);
         })?;
-        watcher.watch(path, RecursiveMode::Recursive)?;
         let mut result = Self {
-            _watcher: watcher,
+            watcher,
             rx,
             opens: inotify::Inotify::init()?,
-            directories: Default::default(),
+            directories: HashMap::new(),
+            root: path.to_path_buf(),
         };
-        result.watch_opens(path)?;
+        result.refresh_watches()?;
         Ok(result)
     }
-    fn watch_opens(&mut self, root: &Path) -> Result<()> {
-        let mut pending = vec![root.to_path_buf()];
-        while let Some(path) = pending.pop() {
-            if self.directories.len() >= 10000 {
-                return Err("Desktop exceeds the 10000 directory watch limit".into());
-            }
-            if path.is_symlink() || !path.is_dir() {
+
+    fn refresh_watches(&mut self) -> Result<()> {
+        let mut desired = HashSet::from([self.root.clone()]);
+        desired.extend(scan_desktop(&self.root)?.into_iter().filter(|p| {
+            !p.is_symlink()
+                && p.is_dir()
+                && p.strip_prefix(&self.root).is_ok_and(|relative| {
+                    relative.components().count() < MAX_CONTAINER_DEPTH as usize
+                })
+        }));
+        let obsolete: Vec<_> = self
+            .directories
+            .iter()
+            .filter(|(_, path)| !desired.contains(*path))
+            .map(|(wd, path)| (wd.clone(), path.clone()))
+            .collect();
+        for (wd, path) in obsolete {
+            let _ = self.watcher.unwatch(&path);
+            let _ = self.opens.rm_watch(wd.clone());
+            self.directories.remove(&wd);
+        }
+        for path in desired {
+            if self.directories.values().any(|p| p == &path) {
                 continue;
             }
+            self.watcher.watch(&path, RecursiveMode::NonRecursive)?;
             let wd = self.opens.add_watch(&path, inotify::WatchMask::OPEN)?;
-            self.directories.insert(wd, path.clone());
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        pending.push(entry.path());
-                    }
-                }
-            }
+            self.directories.insert(wd, path);
         }
         Ok(())
     }
@@ -1199,27 +1400,30 @@ impl DesktopWatcher {
 impl FileWatcher for DesktopWatcher {
     fn events(&mut self) -> Result<Vec<FileEvent>> {
         let mut result = vec![];
-        let pending: Vec<_> = self.rx.try_iter().take(1024).collect();
-        for e in pending {
-            let e = e?;
-            match e.kind {
+        let mut refresh = false;
+        for event in self.rx.try_iter().take(1024) {
+            let event = event?;
+            match event.kind {
                 EventKind::Access(AccessKind::Open(
                     AccessMode::Any | AccessMode::Read | AccessMode::Write | AccessMode::Execute,
-                )) => result.extend(
-                    e.paths
-                        .into_iter()
-                        .filter(|p| p.is_file())
-                        .map(FileEvent::Open),
-                ),
-                EventKind::Remove(_) => result.extend(e.paths.into_iter().map(FileEvent::Removed)),
-                EventKind::Create(_) | EventKind::Modify(_) => {
-                    for p in &e.paths {
-                        if p.is_dir() {
-                            self.watch_opens(p)?;
-                        }
-                    }
-                    result.push(FileEvent::Changed);
+                )) => {
+                    result.extend(
+                        event
+                            .paths
+                            .into_iter()
+                            .filter(|p| p.is_file())
+                            .map(FileEvent::Open),
+                    );
                 }
+                EventKind::Remove(_) => {
+                    result.extend(event.paths.into_iter().map(FileEvent::Removed));
+                    refresh = true;
+                }
+                EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                    result.push(FileEvent::Changed);
+                    refresh = true;
+                }
+                EventKind::Modify(_) => result.push(FileEvent::Changed),
                 _ => {}
             }
         }
@@ -1233,6 +1437,7 @@ impl FileWatcher for DesktopWatcher {
                     }
                     if event.mask.contains(inotify::EventMask::IGNORED) {
                         self.directories.remove(&event.wd);
+                        refresh = true;
                         continue;
                     }
                     if event.mask.contains(inotify::EventMask::OPEN)
@@ -1249,6 +1454,9 @@ impl FileWatcher for DesktopWatcher {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
         }
+        if refresh {
+            self.refresh_watches()?;
+        }
         Ok(result)
     }
 }
@@ -1261,6 +1469,28 @@ mod tests {
     fn test_overlay() -> LinuxOverlay {
         let (conn, index) = x11rb::connect(None).unwrap();
         LinuxOverlay::from_connection(conn, index).unwrap()
+    }
+
+    #[test]
+    fn gio_metadata_parses_multiple_icons_and_prefers_desktop_position() {
+        let paths = vec![
+            PathBuf::from("/home/test/Desktop/HoCa"),
+            PathBuf::from("/home/test/Desktop/Other"),
+        ];
+        let output = "uri: file:///home/test/Desktop/HoCa\nlocal path: /home/test/Desktop/HoCa\nattributes:\n  metadata::nautilus-icon-position: 100,200\n  metadata::desktop-icon-position: \"420,250\"\nuri: file:///home/test/Desktop/Other\nlocal path: /home/test/Desktop/Other\nattributes:\n  metadata::nemo-icon-position: 60, 150\n";
+        let positions = parse_gio_icon_positions(output, &paths);
+        assert_eq!(positions.get(&paths[0]), Some(&(420, 250)));
+        assert_eq!(positions.get(&paths[1]), Some(&(60, 150)));
+        assert_eq!(parse_icon_coordinate("invalid"), None);
+        assert_eq!(parse_icon_coordinate("\"-20, 300\""), Some((-20, 300)));
+    }
+
+    #[test]
+    fn custom_desktop_path_is_preserved() {
+        assert_eq!(
+            resolve_desktop_path("/tmp/custom-desktop").unwrap(),
+            PathBuf::from("/tmp/custom-desktop")
+        );
     }
 
     #[test]
@@ -1884,6 +2114,64 @@ mod tests {
             "The root pool must not block desktop clicks"
         );
         overlay.input().unwrap();
+    }
+
+    #[test]
+    fn scan_and_watch_stop_at_depth_four_and_follow_directory_renames() {
+        let root = std::env::temp_dir().join(format!("khoai-fish-depth-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b/c/d")).unwrap();
+        let tracked = root.join("a/b/c/file.txt");
+        let excluded = root.join("a/b/c/d/deep.txt");
+        std::fs::write(&tracked, b"tracked").unwrap();
+        std::fs::write(&excluded, b"excluded").unwrap();
+        let nodes = scan_desktop(&root).unwrap();
+        assert!(nodes.contains(&tracked));
+        assert!(nodes.contains(&root.join("a/b/c/d")));
+        assert!(!nodes.contains(&excluded));
+        let mut watcher = DesktopWatcher::new(&root).unwrap();
+        assert!(watcher.directories.values().all(|p| p
+            .strip_prefix(&root)
+            .unwrap()
+            .components()
+            .count()
+            < 4));
+        std::fs::File::open(&tracked).unwrap();
+        assert!(watcher
+            .events()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, FileEvent::Open(p) if p == &tracked)));
+        std::fs::rename(root.join("a"), root.join("renamed")).unwrap();
+        let mut changed = false;
+        for _ in 0..50 {
+            changed |= watcher
+                .events()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, FileEvent::Changed | FileEvent::Removed(_)));
+            if watcher
+                .directories
+                .values()
+                .any(|p| p == &root.join("renamed/b/c"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(changed);
+        assert!(watcher
+            .directories
+            .values()
+            .any(|p| p == &root.join("renamed/b/c")));
+        let renamed_file = root.join("renamed/b/c/file.txt");
+        std::fs::File::open(&renamed_file).unwrap();
+        assert!(watcher
+            .events()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, FileEvent::Open(p) if p == &renamed_file)));
+        drop(watcher);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -13,14 +13,14 @@ cargo build --release
 ```
 
 Requires an X11 session with SHAPE, XInput2, an EWMH window manager, and an
-existing `~/Desktop` directory. ARGB transparency requires a running X11
+existing Desktop directory. The default Desktop location comes from
+`xdg-user-dir DESKTOP`, with `~/Desktop` as a fallback. ARGB transparency requires a running X11
 compositing manager. Wayland/XWayland sessions are rejected before an overlay is
 created: X11 cannot enumerate native Wayland app windows, so an empty X11 window
 list cannot safely be treated as exposed wallpaper. Use a full X11/Xorg desktop
 session. Supporting Wayland requires a compositor-specific integration; changing
 DISPLAY or forcing only this app through XWayland does not solve occlusion.
-Defaults are
-embedded in the executable; to use edited assets explicitly:
+Defaults are embedded in the executable; to use edited assets explicitly:
 
 ```sh
 ./target/release/khoai-fish --config assets/config.json --species assets/species.json
@@ -57,15 +57,27 @@ defensive zero-alpha pass.
   cloned; persistence does not imply saving across application restarts.
 - Local system hours determine activity, including overnight schedules. Start
   is inclusive and end exclusive; equal hours mean active all day.
-- Active fish swim toward a left-edge exit portal in open tanks and ascend
-  through closed parents toward the Desktop. Inactive fish seek child tanks;
-  each encounter has probability `base_dive_probability * 0.5^depth`, with a
-  two-second cooldown between attempts.
-- Closed files and folders are dormant tanks. Opening a folder reveals its
-  residents. Opening a file evacuates residents to the nearest visible ancestor.
+- Files and directories are tracked to depth four below the Desktop. Top-level
+  portals use GIO icon-position metadata when present and an 84 by 84 hitbox;
+  missing positions fall back to a left-column grid. Open folder panes use a
+  deterministic grid for their children.
+- While a fish overlaps a portal, each frame applies the per-second probability
+  `base_dive_probability * 0.5^depth`, doubled for inactive species and capped
+  at one. Failed rolls retry while the fish remains over the icon. Nearby closed
+  Desktop folders gently attract fish from within 140 pixels.
+- Fish entering closed files or folders become dormant. Opening a folder wakes
+  all its residents inside its content pane. Closing or minimizing it makes
+  them dormant again, unless another visible window displays that same folder.
+- Open folders have top and left exit portals to their immediate parent. Active
+  fish steer toward exits; dormant active fish ascend toward the Desktop one
+  level at a time. Container transitions have a two-second cooldown.
+- File-open notifications or a unique active-window file-title match evacuate
+  every resident exactly one level to its parent with a burst velocity. If the
+  parent is closed, residents stay dormant there until it opens.
 - Overlapping open tanks transfer ownership to the closest containing window
   center. Dragging windows moves their residents with them, preserving ownership
-  when tanks separate. The Desktop does not connect otherwise separate windows.
+  when tanks separate. Flocking and food seeking span connected window chains.
+  The Desktop does not connect otherwise separate windows.
 - Fish appear only on exposed Desktop wallpaper and inside supported file
   manager panes. Desktop fish are clipped behind every visible application;
   folder fish are clipped to their pane and behind higher windows in the stack.
@@ -96,11 +108,20 @@ both client and frame coordinates are translated to the root. Frame extents and
 actual frame bounds cover titlebars and borders. A final zero-alpha pass clears
 all pixels outside the union of exposed aquarium regions before presentation.
 
-X11 does not expose universal desktop icon coordinates. Closed containers use a
-bottom-edge portal instead. The inventory is capped at 10,000 entries; symlink
-directories are not traversed. Filesystem changes are coalesced for one second.
+The app batches `gio info -a "metadata::*"` requests for top-level Desktop
+items every two seconds on a background thread. It reads
+`metadata::desktop-icon-position`, `metadata::nautilus-icon-position`, and
+`metadata::nemo-icon-position` when they contain `x,y` coordinates. Some desktop
+icon managers do not publish positions through GIO; those items use the fallback
+grid at `(48, 48 + index * 100)`. Open folder panes use a separate grid because
+X11 does not expose file-view icon positions. Grid placement changes with the
+pane bounds or child list. The inventory
+reports an error above 10,000 nodes; symlink directories are not traversed.
+The Desktop is depth zero, its direct children depth one, and nodes beyond depth
+four are excluded. Filesystem inventory changes are coalesced for one second.
 
-`notify` handles recursive filesystem changes. A separate nonblocking inotify
+`notify` watches individual directories through depth three, detecting children
+through depth four. Watch registrations follow new and renamed directories. A separate nonblocking inotify
 subscription handles `IN_OPEN`, which notify 6 does not subscribe to. Any process
 opening a file can evacuate its fish, including indexers; Linux does not identify
 an open as a human action. Fish never modify the files they inhabit. Raw click
@@ -128,7 +149,8 @@ server/compositor costs if those are part of the budget.
 
 Tests cover depth decay, overnight schedules, persistent identities, screen
 containment, overlapping-window ownership and splitting, feeding, evacuation,
-and actual Linux `IN_OPEN` delivery. Live visual behavior requires a desktop
+portal entry rolls, folder wake/sleep cycles, one-level file evacuation, bounded
+filesystem scanning, rename watcher refresh, and actual Linux `IN_OPEN` delivery. Live visual behavior requires a desktop
 session; the regular tests do not open an overlay.
 
 Before the ARGB renderer change, a local eight-second X11 smoke run with 75 fish and an empty test Desktop

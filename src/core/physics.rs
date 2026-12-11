@@ -12,19 +12,56 @@ pub fn sprite<'a>(f: &Fish, s: &'a Species) -> &'a str {
         &s.sprite_right
     }
 }
+pub struct Neighbors<'a> {
+    pub fish: &'a [Fish],
+    pub food: &'a [Food],
+    pub tanks: &'a [u64],
+}
+
+pub fn connected_windows(owner: u64, pools: &[WindowPool]) -> Vec<u64> {
+    let mut connected = vec![owner];
+    if owner == 0 {
+        return connected;
+    }
+    let mut index = 0;
+    while index < connected.len() {
+        if let Some(current) = pools
+            .iter()
+            .find(|p| p.window_id == connected[index] && !p.is_minimized)
+        {
+            for pool in pools.iter().filter(|p| p.window_id != 0 && !p.is_minimized) {
+                if current.bounds.overlaps(&pool.bounds) && !connected.contains(&pool.window_id) {
+                    connected.push(pool.window_id);
+                }
+            }
+        }
+        index += 1;
+    }
+    connected
+}
+
 pub fn steer(
     f: &mut Fish,
-    peers: &[Fish],
-    food: &[Food],
+    neighbors: &Neighbors<'_>,
     cursor: (f32, f32),
     radius: f32,
     speed: f32,
+    attraction: Option<(f32, f32)>,
     dt: f32,
 ) {
+    if f.state == FishState::Evacuate {
+        f.screen_x += f.vx * dt;
+        f.screen_y += f.vy * dt;
+        let decay = (-0.6 * dt).exp();
+        f.vx *= decay;
+        f.vy *= decay;
+        return;
+    }
     let (mut ax, mut ay, mut cx, mut cy, mut vx, mut vy, mut n) = (0., 0., 0., 0., 0., 0., 0.);
-    for p in peers
+    for p in neighbors
+        .fish
         .iter()
-        .filter(|p| !p.dormant && p.id != f.id && p.owner_window_id == f.owner_window_id)
+        .filter(|p| !p.dormant && p.id != f.id && neighbors.tanks.contains(&p.owner_window_id))
     {
         let dx = f.screen_x - p.screen_x;
         let dy = f.screen_y - p.screen_y;
@@ -45,12 +82,20 @@ pub fn steer(
         ax += (cx / n - f.screen_x) * 0.15 + (vx / n - f.vx) * 0.5;
         ay += (cy / n - f.screen_y) * 0.15 + (vy / n - f.vy) * 0.5;
     }
+    if let Some((x, y)) = attraction {
+        let dx = x - f.screen_x;
+        let dy = y - f.screen_y;
+        let distance = dx.hypot(dy).max(1.);
+        ax += dx / distance * speed * 1.5;
+        ay += dy / distance * speed * 1.5;
+    }
     let dx = f.screen_x - cursor.0;
     let dy = f.screen_y - cursor.1;
     let fleeing = dx * dx + dy * dy < radius * radius;
-    let target = food
+    let target = neighbors
+        .food
         .iter()
-        .filter(|p| p.owner_window_id == f.owner_window_id)
+        .filter(|p| neighbors.tanks.contains(&p.owner_window_id))
         .min_by(|a, b| {
             ((a.x - f.screen_x).powi(2) + (a.y - f.screen_y).powi(2))
                 .total_cmp(&((b.x - f.screen_x).powi(2) + (b.y - f.screen_y).powi(2)))
@@ -111,5 +156,59 @@ pub fn contain(f: &mut Fish, r: Rect) {
     if f.screen_y > bottom {
         f.screen_y = bottom;
         f.vy = -f.vy.abs();
+    }
+}
+
+pub fn place_inside(f: &mut Fish, r: Rect) {
+    let seed = (f.id as u64).wrapping_mul(2654435761);
+    let fx = 0.2 + (seed % 601) as f32 / 1000.;
+    let fy = 0.2 + ((seed / 601) % 601) as f32 / 1000.;
+    f.screen_x = r.x as f32 + (r.w - 60).max(0) as f32 * fx;
+    f.screen_y = r.y as f32 + 13_f32.min(r.h as f32) + (r.h - 17).max(0) as f32 * fy;
+}
+
+pub fn exit_target(f: &Fish, r: Rect) -> (f32, f32) {
+    let left = (r.x as f32, r.center().1);
+    let top = (r.center().0, r.y as f32);
+    if (f.screen_x - left.0).hypot(f.screen_y - left.1)
+        <= (f.screen_x - top.0).hypot(f.screen_y - top.1)
+    {
+        left
+    } else {
+        top
+    }
+}
+
+pub fn at_exit(f: &Fish, r: Rect) -> bool {
+    (f.screen_x <= r.x as f32 + 12. && (f.screen_y - r.center().1).abs() <= 24.)
+        || (f.screen_y <= r.y as f32 + 12. && (f.screen_x - r.center().0).abs() <= 24.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn connections_are_transitive_but_desktop_is_not_a_bridge() {
+        let pool = |id, x| WindowPool {
+            window_id: id,
+            target_path: "/Desktop".into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                w: 100,
+                h: 100,
+            },
+            is_minimized: false,
+        };
+        let pools = vec![
+            pool(0, 0),
+            pool(1, 0),
+            pool(2, 80),
+            pool(3, 160),
+            pool(4, 500),
+        ];
+        assert_eq!(connected_windows(1, &pools), vec![1, 2, 3]);
+        assert_eq!(connected_windows(0, &pools), vec![0]);
+        assert_eq!(connected_windows(4, &pools), vec![4]);
     }
 }

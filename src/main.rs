@@ -11,35 +11,17 @@ fn run() -> platform::Result<()> {
             world::World,
         },
         platform::{
-            linux::{DesktopWatcher, LinuxOverlay},
+            linux::{resolve_desktop_path, scan_desktop, DesktopWatcher, IconPoller, LinuxOverlay},
             FileEvent, FileWatcher, OverlayRenderer, WindowTracker,
         },
     };
     use std::{
-        path::{Path, PathBuf},
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
         time::{Duration, Instant},
     };
-    fn scan(path: &Path, out: &mut Vec<PathBuf>) {
-        if out.len() >= 10000 {
-            return;
-        }
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for e in entries.flatten() {
-                if out.len() >= 10000 {
-                    break;
-                }
-                let p = e.path();
-                out.push(p.clone());
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    scan(&p, out);
-                }
-            }
-        }
-    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help") {
         println!("khoai-fish [--config PATH] [--species PATH] [--debug-windows]\nRequires X11, SHAPE and an existing Desktop directory. Ctrl-C stops the aquarium.");
@@ -66,11 +48,7 @@ fn run() -> platform::Result<()> {
     let config: Config = serde_json::from_str(&config_text)?;
     config.validate()?;
     let species: Vec<Species> = serde_json::from_str(&species_text)?;
-    let desktop = if let Some(rest) = config.desktop_path.strip_prefix("~/") {
-        PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(rest)
-    } else {
-        PathBuf::from(&config.desktop_path)
-    };
+    let desktop = resolve_desktop_path(&config.desktop_path)?;
     let desktop = desktop
         .canonicalize()
         .map_err(|e| format!("Cannot access Desktop {}: {e}", desktop.display()))?;
@@ -83,8 +61,9 @@ fn run() -> platform::Result<()> {
     let mut overlay = LinuxOverlay::new()?;
     overlay.set_debug_windows(debug_windows);
     let mut world = World::new(config, species, desktop.clone(), overlay.bounds())?;
-    scan(&desktop, &mut world.containers);
     let mut watcher = DesktopWatcher::new(&desktop)?;
+    let mut icon_poller = IconPoller::new();
+    world.set_containers(scan_desktop(&desktop)?);
     let frame = Duration::from_secs_f64(1. / world.config.fps as f64);
     let mut previous = Instant::now();
     let mut active = None;
@@ -109,24 +88,17 @@ fn run() -> platform::Result<()> {
             }
         }
         if dirty && last_scan.elapsed() >= Duration::from_secs(1) {
-            let mut containers = Vec::new();
-            scan(&desktop, &mut containers);
-            let missing: Vec<_> = world
-                .containers
-                .iter()
-                .filter(|p| !p.exists())
-                .cloned()
-                .collect();
-            for path in missing {
-                world.removed(&path);
-            }
-            world.containers = containers;
+            world.set_containers(scan_desktop(&desktop)?);
+            overlay.invalidate_inventory();
             dirty = false;
             last_scan = start;
         }
+        if let Some(positions) = icon_poller.poll(&desktop, &world.containers) {
+            world.set_desktop_icon_positions(positions);
+        }
         {
             let pools = overlay.windows(&desktop, &world.containers)?;
-            let new_active = overlay.active_path(&pools)?;
+            let new_active = overlay.active_path()?;
             world.sync_pools(pools, overlay.bounds());
             world.sync_visibility(overlay.stacking());
             if new_active != active {
