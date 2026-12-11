@@ -542,17 +542,6 @@ impl World {
         self.visible_regions(fish.owner_window_id)
     }
 
-    pub fn occluded_regions(&self) -> Vec<Rect> {
-        // A final transparent-clear pass must preserve only exposed tank pixels.
-        let mut blocked = vec![self.pools[0].bounds];
-        for regions in self.visibility.values() {
-            for &visible in regions {
-                blocked = subtract(blocked, visible);
-            }
-        }
-        blocked
-    }
-
     fn reset_feeding_mode(&mut self) {
         self.feeding_mode = false;
         self.feeding_timeout = 0.;
@@ -1679,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn final_clear_preserves_only_exposed_tanks_and_depth_zero_stays_on_wallpaper() {
+    fn visibility_preserves_only_exposed_tanks_and_depth_zero_stays_on_wallpaper() {
         let mut w = world();
         let pane = Rect {
             x: 100,
@@ -1727,11 +1716,10 @@ mod tests {
             is_desktop: false,
         };
         w.sync_visibility(&[lower_app, manager, upper_app]);
-        let clear = w.occluded_regions();
-        assert!(clear.iter().any(|&r| covers(r, 300., 200.)));
-        assert!(clear.iter().any(|&r| covers(r, 150., 110.))); // Toolbar.
-        assert!(!clear.iter().any(|&r| covers(r, 150., 200.))); // Exposed manager pane.
-        assert!(!clear.iter().any(|&r| covers(r, 10., 10.))); // Wallpaper.
+        assert!(!w.visible_regions(10).iter().any(|&r| covers(r, 300., 200.)));
+        assert!(!w.visible_regions(10).iter().any(|&r| covers(r, 150., 110.)));
+        assert!(w.visible_regions(10).iter().any(|&r| covers(r, 150., 200.)));
+        assert!(w.visible_regions(0).iter().any(|&r| covers(r, 10., 10.)));
         w.fish[0].owner_window_id = 0;
         w.fish[0].depth = 0;
         assert!(!w

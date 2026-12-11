@@ -32,12 +32,68 @@ struct ShapeFallback {
     gc: u32,
 }
 
+struct RenderBatch {
+    glyphset: u32,
+    dst_picture: u32,
+    argb_format: u32,
+    raster_pixmap: u32,
+    raster_gc: u32,
+    uploaded: [bool; 128],
+    sources: HashMap<u32, u32>,
+    queued: Vec<(u32, i16, i16, u8)>,
+    commands: Vec<u8>,
+}
+
 #[derive(Clone, Copy)]
 struct TextBounds {
     left: i32,
     right: i32,
     ascent: i32,
     descent: i32,
+}
+
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    let right = (a.x + a.w).max(b.x + b.w);
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect {
+        x,
+        y,
+        w: right - x,
+        h: bottom - y,
+    }
+}
+
+fn padded_dirty(screen: Rect, rect: Rect) -> Option<Rect> {
+    intersection(
+        screen,
+        Rect {
+            x: rect.x - 4,
+            y: rect.y - 4,
+            w: rect.w + 8,
+            h: rect.h + 8,
+        },
+    )
+}
+
+fn merge_dirty(rects: &mut Vec<Rect>) {
+    let mut index = 0;
+    while index < rects.len() {
+        let mut next = index + 1;
+        while next < rects.len() {
+            let a = rects[index];
+            let b = rects[next];
+            if a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h {
+                rects[index] = rect_union(a, b);
+                rects.swap_remove(next);
+                next = index + 1;
+            } else {
+                next += 1;
+            }
+        }
+        index += 1;
+    }
 }
 
 fn unit_heading(vx: f32, vy: f32) -> (f32, f32) {
@@ -314,11 +370,18 @@ pub struct LinuxOverlay {
     debug_lines: RefCell<HashMap<u32, String>>,
     debug_stack: Option<String>,
     fallback: Option<ShapeFallback>,
+    render_batch: Option<RenderBatch>,
     back_pixmap: u32,
     font: u32,
     glyph_bounds: [Option<TextBounds>; 128],
     char_advance_px: f32,
     clip_scratch: Vec<Rectangle>,
+    prev_dirty_rects: Vec<Rect>,
+    curr_dirty_rects: Vec<Rect>,
+    copy_dirty_rects: Vec<Rect>,
+    last_window_scan: Option<Instant>,
+    window_dirty: bool,
+    resize_pending: bool,
     bounds: Rect,
     client_atom: u32,
     client_list_atom: u32,
@@ -366,13 +429,17 @@ impl LinuxOverlay {
             h: screen.height_in_pixels as i32,
         };
         // Depth alone does not imply alpha. Confirm the visual's Render format.
-        let formats = if conn
+        let (formats, render_batch_supported) = if conn
             .extension_information(render::X11_EXTENSION_NAME)?
             .is_some()
         {
-            Some(conn.render_query_pict_formats()?.reply()?)
+            let version = conn.render_query_version(0, 11)?.reply()?;
+            (
+                Some(conn.render_query_pict_formats()?.reply()?),
+                version.major_version > 0 || version.minor_version >= 10,
+            )
         } else {
-            None
+            (None, false)
         };
         let argb_visual = screen
             .allowed_depths
@@ -485,6 +552,65 @@ impl LinuxOverlay {
         .check()?;
         conn.create_pixmap(depth, back_pixmap, window, bounds.w as u16, bounds.h as u16)?
             .check()?;
+        let render_batch = if argb && render_batch_supported {
+            let formats = formats.as_ref().unwrap();
+            let argb_format = formats.screens[index]
+                .depths
+                .iter()
+                .flat_map(|depth| &depth.visuals)
+                .find(|entry| entry.visual == visual.visual_id)
+                .map(|entry| entry.format)
+                .ok_or("Missing ARGB XRender format")?;
+            let a8 = formats.formats.iter().find(|format| {
+                format.depth == 8
+                    && format.type_ == render::PictType::DIRECT
+                    && format.direct.alpha_mask == 255
+                    && format.direct.red_mask == 0
+                    && format.direct.green_mask == 0
+                    && format.direct.blue_mask == 0
+            });
+            if let Some(a8) = a8 {
+                let glyphset = conn.generate_id()?;
+                let dst_picture = conn.generate_id()?;
+                let raster_pixmap = conn.generate_id()?;
+                let raster_gc = conn.generate_id()?;
+                conn.render_create_glyph_set(glyphset, a8.id)?.check()?;
+                conn.render_create_picture(
+                    dst_picture,
+                    back_pixmap,
+                    argb_format,
+                    &render::CreatePictureAux::new(),
+                )?
+                .check()?;
+                conn.create_pixmap(depth, raster_pixmap, window, 64, 64)?
+                    .check()?;
+                conn.create_gc(
+                    raster_gc,
+                    raster_pixmap,
+                    &CreateGCAux::new()
+                        .font(font)
+                        .function(GX::COPY)
+                        .plane_mask(u32::MAX)
+                        .foreground(u32::MAX),
+                )?
+                .check()?;
+                Some(RenderBatch {
+                    glyphset,
+                    dst_picture,
+                    argb_format,
+                    raster_pixmap,
+                    raster_gc,
+                    uploaded: [false; 128],
+                    sources: HashMap::new(),
+                    queued: Vec::new(),
+                    commands: Vec::new(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let frame = [Rectangle {
             x: 0,
             y: 0,
@@ -528,6 +654,14 @@ impl LinuxOverlay {
         )?
         .check()?;
         conn.map_window(window)?;
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
+        )?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
         conn.xinput_xi_select_events(
             root,
@@ -568,11 +702,18 @@ impl LinuxOverlay {
             debug_lines: RefCell::new(HashMap::new()),
             debug_stack: None,
             fallback,
+            render_batch,
             back_pixmap,
             font,
             glyph_bounds: [None; 128],
             char_advance_px,
             clip_scratch: Vec::new(),
+            prev_dirty_rects: Vec::new(),
+            curr_dirty_rects: Vec::new(),
+            copy_dirty_rects: Vec::new(),
+            last_window_scan: None,
+            window_dirty: true,
+            resize_pending: false,
             bounds,
             client_atom,
             client_list_atom,
@@ -604,6 +745,69 @@ impl LinuxOverlay {
             | channel((rgb >> 8) & 255, self.green_mask)
             | channel(rgb & 255, self.blue_mask)
     }
+    fn text_bounds(&mut self, glyph: u8) -> Result<TextBounds> {
+        if let Some(metrics) = self.glyph_bounds[glyph as usize] {
+            return Ok(metrics);
+        }
+        let extents = self
+            .conn
+            .query_text_extents(
+                self.font,
+                &[Char2b {
+                    byte1: 0,
+                    byte2: glyph,
+                }],
+            )?
+            .reply()?;
+        let metrics = TextBounds {
+            left: extents.overall_left,
+            right: extents.overall_right,
+            ascent: i32::from(extents.overall_ascent),
+            descent: i32::from(extents.overall_descent),
+        };
+        self.glyph_bounds[glyph as usize] = Some(metrics);
+        Ok(metrics)
+    }
+
+    fn glyph_placement(&mut self, x: f32, y: f32, glyph: u8) -> Result<Option<(i16, i16, Rect)>> {
+        let Some((x, y)) = drawing_position(self.bounds, x, y) else {
+            return Ok(None);
+        };
+        let metrics = self.text_bounds(glyph)?;
+        Ok(Some((
+            x,
+            y,
+            Rect {
+                x: i32::from(x) + metrics.left,
+                y: i32::from(y) - metrics.ascent,
+                w: metrics.right - metrics.left,
+                h: metrics.ascent + metrics.descent,
+            },
+        )))
+    }
+
+    fn clip_sprite(&mut self, rect: Rect, regions: &[Rect]) -> Option<Rect> {
+        self.clip_scratch.clear();
+        let mut drawn = None;
+        for region in regions {
+            if let Some(part) =
+                intersection(*region, rect).and_then(|r| intersection(self.bounds, r))
+            {
+                if let Some(clip) = input_rectangle(
+                    self.bounds,
+                    part.x.into(),
+                    part.y.into(),
+                    part.w.into(),
+                    part.h.into(),
+                ) {
+                    self.clip_scratch.push(clip);
+                    drawn = Some(drawn.map_or(part, |previous| rect_union(previous, part)));
+                }
+            }
+        }
+        drawn
+    }
+
     fn draw_glyph(
         &mut self,
         x: f32,
@@ -611,49 +815,13 @@ impl LinuxOverlay {
         glyph: u8,
         color: u32,
         regions: &[Rect],
-    ) -> Result<()> {
-        let Some((x, y)) = drawing_position(self.bounds, x, y) else {
-            return Ok(());
+    ) -> Result<Option<Rect>> {
+        let Some((x, y, rect)) = self.glyph_placement(x, y, glyph)? else {
+            return Ok(None);
         };
-        let metrics = if let Some(metrics) = self.glyph_bounds[glyph as usize] {
-            metrics
-        } else {
-            let extents = self
-                .conn
-                .query_text_extents(
-                    self.font,
-                    &[Char2b {
-                        byte1: 0,
-                        byte2: glyph,
-                    }],
-                )?
-                .reply()?;
-            let metrics = TextBounds {
-                left: extents.overall_left,
-                right: extents.overall_right,
-                ascent: i32::from(extents.overall_ascent),
-                descent: i32::from(extents.overall_descent),
-            };
-            self.glyph_bounds[glyph as usize] = Some(metrics);
-            metrics
+        let Some(drawn) = self.clip_sprite(rect, regions) else {
+            return Ok(None);
         };
-        let glyph_rect = Rect {
-            x: i32::from(x) + metrics.left,
-            y: i32::from(y) - metrics.ascent,
-            w: metrics.right - metrics.left,
-            h: metrics.ascent + metrics.descent,
-        };
-        self.clip_scratch.clear();
-        for region in regions {
-            if let Some(clip) = intersection(*region, glyph_rect).and_then(|r| {
-                input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
-            }) {
-                self.clip_scratch.push(clip);
-            }
-        }
-        if self.clip_scratch.is_empty() {
-            return Ok(());
-        }
         self.conn
             .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &self.clip_scratch)?;
         self.conn.change_gc(
@@ -676,28 +844,279 @@ impl LinuxOverlay {
         }
         self.conn
             .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
+        Ok(Some(drawn))
+    }
+
+    fn draw_fish(
+        &mut self,
+        fish: &Fish,
+        species: &Species,
+        regions: &[Rect],
+    ) -> Result<Option<Rect>> {
+        let heading = unit_heading(fish.vx, fish.vy);
+        let sprite = species.sprite.as_bytes();
+        let mut glyphs = [(0_i16, 0_i16, 0_u8); 10];
+        let mut count = 0;
+        let mut bounds = None;
+        for (index, &glyph) in sprite.iter().enumerate() {
+            let (dx, dy) = rotated_offset(index, sprite.len(), self.char_advance_px, heading);
+            let glyph = oriented_glyph(glyph, heading);
+            if let Some((x, y, rect)) =
+                self.glyph_placement(fish.screen_x + dx, fish.screen_y + dy, glyph)?
+            {
+                glyphs[count] = (x, y, glyph);
+                count += 1;
+                bounds = Some(bounds.map_or(rect, |previous| rect_union(previous, rect)));
+            }
+        }
+        let Some(bounds) = bounds else {
+            return Ok(None);
+        };
+        let Some(drawn) = self.clip_sprite(bounds, regions) else {
+            return Ok(None);
+        };
+        self.conn
+            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &self.clip_scratch)?;
+        self.conn.change_gc(
+            self.gc,
+            &ChangeGCAux::new()
+                .function(GX::COPY)
+                .plane_mask(u32::MAX)
+                .foreground(self.pixel(species.color)),
+        )?;
+        if let Some(mask) = &self.fallback {
+            self.conn.set_clip_rectangles(
+                ClipOrdering::UNSORTED,
+                mask.gc,
+                0,
+                0,
+                &self.clip_scratch,
+            )?;
+        }
+        for &(x, y, glyph) in &glyphs[..count] {
+            let item = [1, 0, glyph];
+            if let Some(mask) = &self.fallback {
+                self.conn.poly_text8(mask.pixmap, mask.gc, x, y, &item)?;
+            }
+            self.conn
+                .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
+        }
+        Ok(Some(drawn))
+    }
+
+    fn ensure_render_glyph(&mut self, glyph: u8) -> Result<()> {
+        if self
+            .render_batch
+            .as_ref()
+            .is_some_and(|batch| batch.uploaded[glyph as usize])
+        {
+            return Ok(());
+        }
+        let metrics = self.text_bounds(glyph)?;
+        let batch = self.render_batch.as_mut().unwrap();
+        self.conn.change_gc(
+            self.transfer_gc,
+            &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
+        )?;
+        self.conn.poly_fill_rectangle(
+            batch.raster_pixmap,
+            self.transfer_gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            }],
+        )?;
+        self.conn
+            .poly_text8(batch.raster_pixmap, batch.raster_gc, 32, 32, &[1, 0, glyph])?;
+        let image = self
+            .conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                batch.raster_pixmap,
+                0,
+                0,
+                64,
+                64,
+                u32::MAX,
+            )?
+            .reply()?;
+        let width = (metrics.right - metrics.left).max(0) as usize;
+        let height = (metrics.ascent + metrics.descent).max(0) as usize;
+        let stride = width.div_ceil(4) * 4;
+        let mut data = vec![0_u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let source_x = 32 + metrics.left + x as i32;
+                let source_y = 32 - metrics.ascent + y as i32;
+                if !(0..64).contains(&source_x) || !(0..64).contains(&source_y) {
+                    continue;
+                }
+                let offset = (source_y as usize * 64 + source_x as usize) * 4;
+                if image
+                    .data
+                    .get(offset..offset + 4)
+                    .is_some_and(|bytes| bytes.iter().any(|&byte| byte != 0))
+                {
+                    data[y * stride + x] = 255;
+                }
+            }
+        }
+        self.conn
+            .render_add_glyphs(
+                batch.glyphset,
+                &[glyph as u32],
+                &[render::Glyphinfo {
+                    width: width as u16,
+                    height: height as u16,
+                    x: -metrics.left as i16,
+                    y: metrics.ascent as i16,
+                    x_off: 0,
+                    y_off: 0,
+                }],
+                &data,
+            )?
+            .check()?;
+        batch.uploaded[glyph as usize] = true;
         Ok(())
     }
 
-    fn draw_fish(&mut self, fish: &Fish, species: &Species, regions: &[Rect]) -> Result<()> {
+    fn queue_render_fish(
+        &mut self,
+        fish: &Fish,
+        species: &Species,
+        regions: &[Rect],
+    ) -> Result<Option<Rect>> {
         let heading = unit_heading(fish.vx, fish.vy);
         let sprite = species.sprite.as_bytes();
+        let mut glyphs = [(0_i16, 0_i16, 0_u8); 10];
+        let mut count = 0;
+        let mut bounds = None;
         for (index, &glyph) in sprite.iter().enumerate() {
-            let (x, y) = rotated_offset(index, sprite.len(), self.char_advance_px, heading);
-            self.draw_glyph(
-                fish.screen_x + x,
-                fish.screen_y + y,
-                oriented_glyph(glyph, heading),
-                species.color,
-                regions,
+            let (dx, dy) = rotated_offset(index, sprite.len(), self.char_advance_px, heading);
+            let glyph = oriented_glyph(glyph, heading);
+            if let Some((x, y, rect)) =
+                self.glyph_placement(fish.screen_x + dx, fish.screen_y + dy, glyph)?
+            {
+                glyphs[count] = (x, y, glyph);
+                count += 1;
+                bounds = Some(bounds.map_or(rect, |previous| rect_union(previous, rect)));
+            }
+        }
+        let Some(bounds) = bounds else {
+            return Ok(None);
+        };
+        let contained = regions.iter().any(|region| {
+            bounds.x >= region.x
+                && bounds.y >= region.y
+                && bounds.x + bounds.w <= region.x + region.w
+                && bounds.y + bounds.h <= region.y + region.h
+        });
+        if !contained {
+            return self.draw_fish(fish, species, regions);
+        }
+        for &(x, y, glyph) in &glyphs[..count] {
+            self.ensure_render_glyph(glyph)?;
+            self.render_batch
+                .as_mut()
+                .unwrap()
+                .queued
+                .push((species.color, x, y, glyph));
+        }
+        Ok(Some(bounds))
+    }
+
+    fn queue_render_glyph(
+        &mut self,
+        x: f32,
+        y: f32,
+        glyph: u8,
+        color: u32,
+        regions: &[Rect],
+    ) -> Result<Option<Rect>> {
+        let Some((x, y, rect)) = self.glyph_placement(x, y, glyph)? else {
+            return Ok(None);
+        };
+        let contained = regions.iter().any(|region| {
+            rect.x >= region.x
+                && rect.y >= region.y
+                && rect.x + rect.w <= region.x + region.w
+                && rect.y + rect.h <= region.y + region.h
+        });
+        if !contained {
+            return self.draw_glyph(x as f32, y as f32, glyph, color, regions);
+        }
+        self.ensure_render_glyph(glyph)?;
+        self.render_batch
+            .as_mut()
+            .unwrap()
+            .queued
+            .push((color, x, y, glyph));
+        Ok(Some(rect))
+    }
+
+    fn flush_render_glyphs(&mut self) -> Result<()> {
+        let batch = self.render_batch.as_mut().unwrap();
+        batch.queued.sort_unstable_by_key(|item| item.0);
+        let mut start = 0;
+        while start < batch.queued.len() {
+            let color = batch.queued[start].0;
+            let mut end = start + 1;
+            while end < batch.queued.len() && batch.queued[end].0 == color {
+                end += 1;
+            }
+            let source = if let Some(&picture) = batch.sources.get(&color) {
+                picture
+            } else {
+                let picture = self.conn.generate_id()?;
+                let channel = |shift| (((color >> shift) & 255_u32) as u16) * 257;
+                self.conn
+                    .render_create_solid_fill(
+                        picture,
+                        render::Color {
+                            red: channel(16),
+                            green: channel(8),
+                            blue: channel(0),
+                            alpha: u16::MAX,
+                        },
+                    )?
+                    .check()?;
+                batch.sources.insert(color, picture);
+                picture
+            };
+            batch.commands.clear();
+            let (mut last_x, mut last_y) = (0_i32, 0_i32);
+            for &(_, x, y, glyph) in &batch.queued[start..end] {
+                let dx = (i32::from(x) - last_x) as i16;
+                let dy = (i32::from(y) - last_y) as i16;
+                batch.commands.extend_from_slice(&[1, 0, 0, 0]);
+                batch.commands.extend_from_slice(&dx.to_ne_bytes());
+                batch.commands.extend_from_slice(&dy.to_ne_bytes());
+                batch.commands.extend_from_slice(&[glyph, 0, 0, 0]);
+                last_x = i32::from(x);
+                last_y = i32::from(y);
+            }
+            self.conn.render_composite_glyphs8(
+                render::PictOp::SRC,
+                source,
+                batch.dst_picture,
+                x11rb::NONE,
+                batch.glyphset,
+                0,
+                0,
+                &batch.commands,
             )?;
+            start = end;
         }
         Ok(())
     }
+
     pub fn invalidate_inventory(&mut self) {
         self.known_paths.clear();
         self.directories.clear();
         self.files.clear();
+        self.window_dirty = true;
     }
 
     pub fn set_virtual_home(&mut self, home: Option<PathBuf>) {
@@ -755,6 +1174,15 @@ impl OverlayRenderer for LinuxOverlay {
                     input.clicks.push((input.cursor.0, input.cursor.1, e.time))
                 }
                 Event::DestroyNotify(e) if e.window == self.window => input.quit = true,
+                Event::ConfigureNotify(e) if e.window == self.root => {
+                    self.resize_pending = true;
+                    self.window_dirty = true;
+                }
+                Event::ConfigureNotify(e) if e.window != self.window => self.window_dirty = true,
+                Event::MapNotify(e) if e.window != self.window => self.window_dirty = true,
+                Event::UnmapNotify(e) if e.window != self.window => self.window_dirty = true,
+                Event::DestroyNotify(_) | Event::ReparentNotify(_) => self.window_dirty = true,
+                Event::PropertyNotify(e) if e.window == self.root => self.window_dirty = true,
                 Event::Error(e) => return Err(format!("X11 protocol error: {e:?}").into()),
                 _ => {}
             }
@@ -762,107 +1190,197 @@ impl OverlayRenderer for LinuxOverlay {
         Ok(input)
     }
     fn render(&mut self, world: &World) -> Result<()> {
-        let g = self.conn.get_geometry(self.root)?.reply()?;
-        if g.width as i32 != self.bounds.w || g.height as i32 != self.bounds.h {
-            self.bounds.w = g.width as i32;
-            self.bounds.h = g.height as i32;
-            self.conn.configure_window(
-                self.window,
-                &ConfigureWindowAux::new()
-                    .width(g.width as u32)
-                    .height(g.height as u32),
-            )?;
-            self.conn.free_pixmap(self.back_pixmap)?;
-            self.back_pixmap = self.conn.generate_id()?;
-            // Root geometry can be depth 24 even when the overlay is ARGB32.
-            self.conn.create_pixmap(
-                self.depth,
-                self.back_pixmap,
-                self.window,
-                g.width,
-                g.height,
-            )?;
-            if let Some(mask) = &mut self.fallback {
-                self.conn.free_pixmap(mask.pixmap)?;
-                mask.pixmap = self.conn.generate_id()?;
-                self.conn
-                    .create_pixmap(1, mask.pixmap, self.root, g.width, g.height)?;
-                self.conn.change_window_attributes(
+        let mut full_copy = false;
+        if self.resize_pending {
+            let g = self.conn.get_geometry(self.root)?.reply()?;
+            self.resize_pending = false;
+            if g.width as i32 != self.bounds.w || g.height as i32 != self.bounds.h {
+                self.bounds.w = g.width as i32;
+                self.bounds.h = g.height as i32;
+                self.conn.configure_window(
                     self.window,
-                    &ChangeWindowAttributesAux::new().background_pixmap(self.back_pixmap),
+                    &ConfigureWindowAux::new()
+                        .width(g.width as u32)
+                        .height(g.height as u32),
                 )?;
+                if let Some(batch) = &self.render_batch {
+                    self.conn.render_free_picture(batch.dst_picture)?;
+                }
+                self.conn.free_pixmap(self.back_pixmap)?;
+                self.back_pixmap = self.conn.generate_id()?;
+                // Root geometry can be depth 24 even when the overlay is ARGB32.
+                self.conn.create_pixmap(
+                    self.depth,
+                    self.back_pixmap,
+                    self.window,
+                    g.width,
+                    g.height,
+                )?;
+                if let Some(batch) = &mut self.render_batch {
+                    batch.dst_picture = self.conn.generate_id()?;
+                    self.conn.render_create_picture(
+                        batch.dst_picture,
+                        self.back_pixmap,
+                        batch.argb_format,
+                        &render::CreatePictureAux::new(),
+                    )?;
+                }
+                if let Some(mask) = &mut self.fallback {
+                    self.conn.free_pixmap(mask.pixmap)?;
+                    mask.pixmap = self.conn.generate_id()?;
+                    self.conn
+                        .create_pixmap(1, mask.pixmap, self.root, g.width, g.height)?;
+                    self.conn.change_window_attributes(
+                        self.window,
+                        &ChangeWindowAttributesAux::new().background_pixmap(self.back_pixmap),
+                    )?;
+                }
+                self.prev_dirty_rects.clear();
+                self.curr_dirty_rects.clear();
+                let full = [Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: g.width,
+                    height: g.height,
+                }];
+                self.conn.change_gc(
+                    self.transfer_gc,
+                    &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
+                )?;
+                self.conn
+                    .poly_fill_rectangle(self.back_pixmap, self.transfer_gc, &full)?;
+                if let Some(mask) = &self.fallback {
+                    self.conn.change_gc(
+                        mask.gc,
+                        &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
+                    )?;
+                    self.conn.poly_fill_rectangle(mask.pixmap, mask.gc, &full)?;
+                    self.conn
+                        .change_gc(mask.gc, &ChangeGCAux::new().foreground(1))?;
+                }
+                full_copy = true;
             }
         }
-        let frame = [Rectangle {
-            x: 0,
-            y: 0,
-            width: self.bounds.w as u16,
-            height: self.bounds.h as u16,
-        }];
-        // GXcopy writes zero alpha as well as zero RGB across the entire frame.
-        self.conn.change_gc(
-            self.transfer_gc,
-            &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
-        )?;
-        self.conn
-            .poly_fill_rectangle(self.back_pixmap, self.transfer_gc, &frame)?;
-        if let Some(mask) = &self.fallback {
+        self.clip_scratch.clear();
+        for &rect in &self.prev_dirty_rects {
+            if let Some(rect) = input_rectangle(
+                self.bounds,
+                rect.x.into(),
+                rect.y.into(),
+                rect.w.into(),
+                rect.h.into(),
+            ) {
+                self.clip_scratch.push(rect);
+            }
+        }
+        if !self.clip_scratch.is_empty() {
             self.conn.change_gc(
-                mask.gc,
+                self.transfer_gc,
                 &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
             )?;
-            self.conn
-                .poly_fill_rectangle(mask.pixmap, mask.gc, &frame)?;
-            self.conn
-                .change_gc(mask.gc, &ChangeGCAux::new().foreground(1))?;
-        }
-        for f in world.fish.iter().filter(|f| !f.dormant) {
-            let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
-            self.draw_fish(f, s, world.fish_visible_regions(f))?;
-        }
-        for (i, p) in world.food.iter().enumerate() {
-            self.draw_glyph(
-                p.x,
-                p.y,
-                b".o*"[i % 3],
-                0xffffff,
-                world.visible_regions(p.owner_window_id.unwrap_or(0)),
+            self.conn.poly_fill_rectangle(
+                self.back_pixmap,
+                self.transfer_gc,
+                &self.clip_scratch,
             )?;
-        }
-        self.conn
-            .change_gc(self.transfer_gc, &ChangeGCAux::new().clip_mask(x11rb::NONE))?;
-        let occluded: Vec<_> = world
-            .occluded_regions()
-            .into_iter()
-            .filter_map(|r| {
-                input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
-            })
-            .collect();
-        if !occluded.is_empty() {
-            self.conn
-                .change_gc(self.transfer_gc, &ChangeGCAux::new().foreground(0))?;
-            self.conn
-                .poly_fill_rectangle(self.back_pixmap, self.transfer_gc, &occluded)?;
             if let Some(mask) = &self.fallback {
                 self.conn.change_gc(
                     mask.gc,
                     &ChangeGCAux::new().foreground(0).clip_mask(x11rb::NONE),
                 )?;
                 self.conn
-                    .poly_fill_rectangle(mask.pixmap, mask.gc, &occluded)?;
+                    .poly_fill_rectangle(mask.pixmap, mask.gc, &self.clip_scratch)?;
+                self.conn
+                    .change_gc(mask.gc, &ChangeGCAux::new().foreground(1))?;
             }
         }
-        self.conn.copy_area(
-            self.back_pixmap,
-            self.window,
-            self.transfer_gc,
-            0,
-            0,
-            0,
-            0,
-            self.bounds.w as u16,
-            self.bounds.h as u16,
-        )?;
+        if let Some(batch) = &mut self.render_batch {
+            batch.queued.clear();
+        }
+        for f in world.fish.iter().filter(|f| !f.dormant) {
+            let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
+            let drawn = if self.render_batch.is_some() {
+                self.queue_render_fish(f, s, world.fish_visible_regions(f))?
+            } else {
+                self.draw_fish(f, s, world.fish_visible_regions(f))?
+            };
+            if let Some(rect) = drawn {
+                if let Some(rect) = padded_dirty(self.bounds, rect) {
+                    self.curr_dirty_rects.push(rect);
+                }
+            }
+        }
+        for (i, p) in world.food.iter().enumerate() {
+            let drawn = if self.render_batch.is_some() {
+                self.queue_render_glyph(
+                    p.x,
+                    p.y,
+                    b".o*"[i % 3],
+                    0xffffff,
+                    world.visible_regions(p.owner_window_id.unwrap_or(0)),
+                )?
+            } else {
+                self.draw_glyph(
+                    p.x,
+                    p.y,
+                    b".o*"[i % 3],
+                    0xffffff,
+                    world.visible_regions(p.owner_window_id.unwrap_or(0)),
+                )?
+            };
+            if let Some(rect) = drawn {
+                if let Some(rect) = padded_dirty(self.bounds, rect) {
+                    self.curr_dirty_rects.push(rect);
+                }
+            }
+        }
+        if self.render_batch.is_some() {
+            self.flush_render_glyphs()?;
+        }
+        self.copy_dirty_rects.clear();
+        self.copy_dirty_rects
+            .extend_from_slice(&self.prev_dirty_rects);
+        self.copy_dirty_rects
+            .extend_from_slice(&self.curr_dirty_rects);
+        merge_dirty(&mut self.copy_dirty_rects);
+        if self.copy_dirty_rects.is_empty() && !full_copy {
+            return Ok(());
+        }
+        if full_copy {
+            self.conn.copy_area(
+                self.back_pixmap,
+                self.window,
+                self.transfer_gc,
+                0,
+                0,
+                0,
+                0,
+                self.bounds.w as u16,
+                self.bounds.h as u16,
+            )?;
+        } else {
+            for &rect in &self.copy_dirty_rects {
+                if let Some(clip) = input_rectangle(
+                    self.bounds,
+                    rect.x.into(),
+                    rect.y.into(),
+                    rect.w.into(),
+                    rect.h.into(),
+                ) {
+                    self.conn.copy_area(
+                        self.back_pixmap,
+                        self.window,
+                        self.transfer_gc,
+                        clip.x,
+                        clip.y,
+                        clip.x,
+                        clip.y,
+                        clip.width,
+                        clip.height,
+                    )?;
+                }
+            }
+        }
         if let Some(mask) = &self.fallback {
             self.conn.shape_mask(
                 shape::SO::SET,
@@ -873,15 +1391,24 @@ impl OverlayRenderer for LinuxOverlay {
                 mask.pixmap,
             )?;
         }
-        self.conn.configure_window(
-            self.window,
-            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        )?;
         self.conn.flush()?;
+        std::mem::swap(&mut self.prev_dirty_rects, &mut self.curr_dirty_rects);
+        self.curr_dirty_rects.clear();
         Ok(())
     }
 }
 impl LinuxOverlay {
+    pub fn windows_due(&self) -> bool {
+        self.window_dirty
+            || self
+                .last_window_scan
+                .is_none_or(|scan| scan.elapsed() >= Duration::from_millis(150))
+    }
+
+    pub fn has_visible_sprites(&self) -> bool {
+        !self.prev_dirty_rects.is_empty()
+    }
+
     pub fn set_debug_windows(&mut self, enabled: bool) {
         self.debug_windows = enabled;
         self.debug_lines.borrow_mut().clear();
@@ -1313,6 +1840,14 @@ impl WindowTracker for LinuxOverlay {
             }
         }
         self.stacking = stacking;
+        if self.window_dirty {
+            self.conn.configure_window(
+                self.window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?;
+        }
+        self.window_dirty = false;
+        self.last_window_scan = Some(Instant::now());
         Ok(pools)
     }
 }
@@ -1323,6 +1858,15 @@ impl Drop for LinuxOverlay {
         if let Some(mask) = &self.fallback {
             let _ = self.conn.free_gc(mask.gc);
             let _ = self.conn.free_pixmap(mask.pixmap);
+        }
+        if let Some(batch) = &self.render_batch {
+            for &picture in batch.sources.values() {
+                let _ = self.conn.render_free_picture(picture);
+            }
+            let _ = self.conn.render_free_picture(batch.dst_picture);
+            let _ = self.conn.render_free_glyph_set(batch.glyphset);
+            let _ = self.conn.free_gc(batch.raster_gc);
+            let _ = self.conn.free_pixmap(batch.raster_pixmap);
         }
         let _ = self.conn.free_pixmap(self.back_pixmap);
         let _ = self.conn.close_font(self.font);
@@ -2090,6 +2634,61 @@ mod tests {
     }
 
     #[test]
+    fn dirty_rectangles_pad_clip_and_merge_motion() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(
+            padded_dirty(
+                screen,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 10,
+                    h: 10
+                }
+            ),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                w: 14,
+                h: 14
+            })
+        );
+        let mut dirty = vec![
+            Rect {
+                x: 100,
+                y: 100,
+                w: 30,
+                h: 20,
+            },
+            Rect {
+                x: 120,
+                y: 100,
+                w: 30,
+                h: 20,
+            },
+            Rect {
+                x: 500,
+                y: 500,
+                w: 10,
+                h: 10,
+            },
+        ];
+        merge_dirty(&mut dirty);
+        assert_eq!(dirty.len(), 2);
+        assert!(dirty.contains(&Rect {
+            x: 100,
+            y: 100,
+            w: 50,
+            h: 20
+        }));
+    }
+
+    #[test]
     fn input_rectangles_clip_to_screen_without_wrapping() {
         let screen = Rect {
             x: 0,
@@ -2487,6 +3086,37 @@ mod tests {
         let first = pixels(&overlay);
         assert!(first.contains(&expected));
         assert!(first.iter().all(|&p| p == 0 || p == expected));
+        overlay
+            .conn
+            .change_gc(
+                overlay.transfer_gc,
+                &ChangeGCAux::new()
+                    .function(GX::COPY)
+                    .plane_mask(u32::MAX)
+                    .foreground(0),
+            )
+            .unwrap();
+        overlay
+            .conn
+            .poly_fill_rectangle(
+                overlay.back_pixmap,
+                overlay.transfer_gc,
+                &[Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: overlay.bounds.w as u16,
+                    height: overlay.bounds.h as u16,
+                }],
+            )
+            .unwrap();
+        overlay
+            .draw_fish(
+                &world.fish[0],
+                &world.species[0],
+                world.fish_visible_regions(&world.fish[0]),
+            )
+            .unwrap();
+        assert_eq!(pixels(&overlay), first);
         // Clip through the middle of a glyph, rather than hiding just its anchor.
         let editor = ScreenWindow {
             window_id: 99,
@@ -2571,6 +3201,9 @@ mod tests {
             fish.dormant = true;
         }
         overlay.render(&world).unwrap();
+        assert!(!overlay.has_visible_sprites());
+        overlay.render(&world).unwrap();
+        assert!(pixels(&overlay).iter().all(|&p| p == 0));
         let input = overlay
             .conn
             .shape_get_rectangles(overlay.window, shape::SK::INPUT)

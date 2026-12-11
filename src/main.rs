@@ -90,7 +90,8 @@ fn run() -> platform::Result<()> {
         Ok(paths)
     };
     world.set_containers(scan_containers()?);
-    let frame = Duration::from_secs_f64(1. / world.config.fps as f64);
+    let active_frame = Duration::from_secs_f64((1. / world.config.fps as f64).max(0.05));
+    let idle_frame = Duration::from_millis(500);
     let mut previous = Instant::now();
     let mut active = None;
     let mut dirty = false;
@@ -98,7 +99,6 @@ fn run() -> platform::Result<()> {
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
         let elapsed = start.duration_since(previous).as_secs_f32();
-        let dt = elapsed.min(0.1);
         previous = start;
         world.advance_feeding(elapsed);
         let input = overlay.input()?;
@@ -132,7 +132,7 @@ fn run() -> platform::Result<()> {
         if let Some(positions) = icon_poller.poll(&desktop, &world.containers, home.as_deref()) {
             world.set_desktop_icon_positions(positions);
         }
-        {
+        if overlay.windows_due() {
             let pools = overlay.windows(&desktop, &world.containers)?;
             let new_active = overlay.active_path()?;
             world.sync_pools(pools, overlay.bounds());
@@ -149,8 +149,19 @@ fn run() -> platform::Result<()> {
         for (x, y, time) in input.clicks {
             world.handle_click(x, y, time);
         }
-        world.step(dt, circadian::current_local_hour(), input.cursor);
+        let hour = circadian::current_local_hour();
+        let mut remaining = elapsed.min(0.5);
+        while remaining > 0.00001 {
+            let dt = remaining.min(0.1);
+            world.step(dt, hour, input.cursor);
+            remaining -= dt;
+        }
         overlay.render(&world)?;
+        let frame = if overlay.has_visible_sprites() {
+            active_frame
+        } else {
+            idle_frame
+        };
         if let Some(remaining) = frame.checked_sub(start.elapsed()) {
             std::thread::sleep(remaining);
         }
