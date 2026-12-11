@@ -85,9 +85,9 @@ defensive zero-alpha pass.
 - Fish appear only on exposed Desktop wallpaper and inside supported file
   manager panes. Desktop fish are clipped behind every visible application;
   folder fish are clipped to their pane and behind higher windows in the stack.
-- Left-click feeds only exposed Desktop water or an unobstructed file manager
-  pane. Rendering, input regions, and feeding share the same occlusion regions.
-  Pane rectangles capture feeding clicks; clicks over other apps pass through.
+- Middle-click drops food only on exposed Desktop water or an unobstructed file
+  manager pane. The overlay input shape stays empty, so all clicks reach the
+  Desktop and applications below it.
 - Fish avoid the cursor, flock, chase and eat falling food, and bounce at screen
   boundaries. Food expires after 20 seconds and is capped at 256 pellets.
 
@@ -105,7 +105,7 @@ windows are excluded.
 The tracker samples EWMH stacking and geometry each frame, including frame
 extents for occlusion. Folder panes begin 36 pixels below the client top edge.
 This is a fixed inset, not widget-level inspection of each file manager's UI.
-The same rectangle subtraction clips entire glyphs, food, and input regions,
+The same rectangle subtraction clips entire glyphs and food,
 including partially covered sprites. Root-tree children supply stacking when EWMH lists are empty and add unlisted
 panels/popups otherwise. Reparented clients are resolved through their frames;
 both client and frame coordinates are translated to the root. Frame extents and
@@ -130,8 +130,8 @@ subscription handles `IN_OPEN`, which notify 6 does not subscribe to. Any proces
 opening a file can evacuate its fish, including indexers; Linux does not identify
 an open as a human action. Fish never modify the files they inhabit. Raw click
 positions use the latest pointer sample, so very fast movement can shift a food
-drop by one frame. The overlay window stays above clients, but pixels and input
-regions over occluding applications remain transparent and click-through. It
+drop by one frame. The overlay window stays above clients, but its input shape
+is always empty and pixels over occluding applications remain transparent. It
 uses the X11 root rectangle as its screen boundary.
 
 ## Structure and resource targets
@@ -141,7 +141,7 @@ uses the X11 root rectangle as its screen boundary.
 one 32-bit ARGB override-redirect window, a transparent color buffer, and the X11
 fixed font. XRender confirms the visual's alpha channel. Each frame clears the
 buffer to transparent zero, draws opaque glyphs, and copies the complete frame.
-Only the input shape changes; the ARGB window never uses a bounding shape.
+The input shape remains empty; the ARGB window never uses a bounding shape.
 Servers without an ARGB visual use the one-bit XShape rendering fallback. Windows implements the same traits with explicit TODO errors.
 
 The release profile optimizes for size and uses LTO, one codegen unit, and

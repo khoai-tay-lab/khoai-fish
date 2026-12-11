@@ -149,6 +149,10 @@ fn drawing_position(bounds: Rect, x: f32, y: f32) -> Option<(i16, i16)> {
     Some((x.clamp(0., max_x) as i16, y.clamp(0., max_y) as i16))
 }
 
+fn drops_food(button: u32) -> bool {
+    button == 2
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StackedClient {
     window: u32,
@@ -297,7 +301,6 @@ pub struct LinuxOverlay {
     glyph_bounds: [Option<TextBounds>; 128],
     char_advance_px: f32,
     clip_scratch: Vec<Rectangle>,
-    input_rectangles: Vec<Rectangle>,
     bounds: Rect,
     client_atom: u32,
     client_list_atom: u32,
@@ -438,7 +441,7 @@ impl LinuxOverlay {
                 .border_pixel(0)
                 .background_pixel(0)
                 .colormap(colormap)
-                .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
+                .event_mask(EventMask::EXPOSURE),
         )?
         .check()?;
         conn.create_gc(
@@ -504,7 +507,8 @@ impl LinuxOverlay {
             0,
             0,
             &[],
-        )?;
+        )?
+        .check()?;
         conn.map_window(window)?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
         conn.xinput_xi_select_events(
@@ -551,7 +555,6 @@ impl LinuxOverlay {
             glyph_bounds: [None; 128],
             char_advance_px,
             clip_scratch: Vec::new(),
-            input_rectangles: Vec::new(),
             bounds,
             client_atom,
             client_list_atom,
@@ -590,7 +593,6 @@ impl LinuxOverlay {
         glyph: u8,
         color: u32,
         regions: &[Rect],
-        input: &mut Vec<Rectangle>,
     ) -> Result<()> {
         let Some((x, y)) = drawing_position(self.bounds, x, y) else {
             return Ok(());
@@ -656,17 +658,10 @@ impl LinuxOverlay {
         }
         self.conn
             .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
-        input.extend_from_slice(&self.clip_scratch);
         Ok(())
     }
 
-    fn draw_fish(
-        &mut self,
-        fish: &Fish,
-        species: &Species,
-        regions: &[Rect],
-        input: &mut Vec<Rectangle>,
-    ) -> Result<()> {
+    fn draw_fish(&mut self, fish: &Fish, species: &Species, regions: &[Rect]) -> Result<()> {
         let heading = unit_heading(fish.vx, fish.vy);
         let sprite = species.sprite.as_bytes();
         for (index, &glyph) in sprite.iter().enumerate() {
@@ -677,7 +672,6 @@ impl LinuxOverlay {
                 oriented_glyph(glyph, heading),
                 species.color,
                 regions,
-                input,
             )?;
         }
         Ok(())
@@ -737,7 +731,9 @@ impl OverlayRenderer for LinuxOverlay {
         input.cursor = (p.root_x as f32, p.root_y as f32);
         while let Some(e) = self.conn.poll_for_event()? {
             match e {
-                Event::XinputRawButtonPress(e) if e.detail == 1 => input.clicks.push(input.cursor),
+                Event::XinputRawButtonPress(e) if drops_food(e.detail) => {
+                    input.clicks.push(input.cursor)
+                }
                 Event::DestroyNotify(e) if e.window == self.window => input.quit = true,
                 Event::Error(e) => return Err(format!("X11 protocol error: {e:?}").into()),
                 _ => {}
@@ -800,11 +796,9 @@ impl OverlayRenderer for LinuxOverlay {
             self.conn
                 .change_gc(mask.gc, &ChangeGCAux::new().foreground(1))?;
         }
-        let mut input = std::mem::take(&mut self.input_rectangles);
-        input.clear();
         for f in world.fish.iter().filter(|f| !f.dormant) {
             let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
-            self.draw_fish(f, s, world.fish_visible_regions(f), &mut input)?;
+            self.draw_fish(f, s, world.fish_visible_regions(f))?;
         }
         for (i, p) in world.food.iter().enumerate() {
             self.draw_glyph(
@@ -813,22 +807,7 @@ impl OverlayRenderer for LinuxOverlay {
                 b".o*"[i % 3],
                 0xffffff,
                 world.visible_regions(p.owner_window_id),
-                &mut input,
             )?;
-        }
-        for pool in world
-            .pools
-            .iter()
-            .filter(|p| p.window_id != 0 && !p.is_minimized)
-        {
-            input.extend(
-                world
-                    .visible_regions(pool.window_id)
-                    .iter()
-                    .filter_map(|r| {
-                        input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
-                    }),
-            );
         }
         self.conn
             .change_gc(self.transfer_gc, &ChangeGCAux::new().clip_mask(x11rb::NONE))?;
@@ -874,21 +853,11 @@ impl OverlayRenderer for LinuxOverlay {
                 mask.pixmap,
             )?;
         }
-        self.conn.shape_rectangles(
-            shape::SO::SET,
-            shape::SK::INPUT,
-            ClipOrdering::UNSORTED,
-            self.window,
-            0,
-            0,
-            &input,
-        )?;
         self.conn.configure_window(
             self.window,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         )?;
         self.conn.flush()?;
-        self.input_rectangles = input;
         Ok(())
     }
 }
@@ -1715,6 +1684,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_middle_button_drops_food() {
+        assert!(!drops_food(1));
+        assert!(drops_food(2));
+        assert!(!drops_food(3));
+        assert!(!drops_food(4));
+        assert!(!drops_food(5));
+    }
+
+    #[test]
     fn sprite_heading_rotates_character_centers_and_faces_forward() {
         assert_eq!(unit_heading(0., 0.), (1., 0.));
         assert_eq!(unit_heading(3., 4.), (0.6, 0.8));
@@ -2342,9 +2320,8 @@ mod tests {
             .unwrap();
         let fish = &world.fish[0];
         let species = &world.species[0];
-        let mut input = Vec::new();
         overlay
-            .draw_fish(fish, species, world.fish_visible_regions(fish), &mut input)
+            .draw_fish(fish, species, world.fish_visible_regions(fish))
             .unwrap();
         // No final erase pass has run: zero occluded pixels proves the drawing GC clips them.
         let clipped = pixels(&overlay);
@@ -2363,18 +2340,10 @@ mod tests {
             .unwrap()
             .reply()
             .unwrap();
-        for r in input.rectangles {
-            assert!(intersection(
-                Rect {
-                    x: r.x.into(),
-                    y: r.y.into(),
-                    w: r.width.into(),
-                    h: r.height.into()
-                },
-                editor.bounds
-            )
-            .is_none());
-        }
+        assert!(
+            input.rectangles.is_empty(),
+            "The overlay must remain click-through"
+        );
         world.feed(60., 50.);
         assert!(world.food.is_empty());
         world.sync_visibility(&[]);
@@ -2406,7 +2375,7 @@ mod tests {
             .unwrap();
         assert!(
             input.rectangles.is_empty(),
-            "The root pool must not block desktop clicks"
+            "The overlay must remain click-through after redraw"
         );
         overlay.input().unwrap();
     }
