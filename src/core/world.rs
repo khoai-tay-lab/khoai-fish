@@ -146,10 +146,30 @@ fn open_window_gateway<'a>(
     best
 }
 
+#[cfg(test)]
 fn choose_weighted_child(
     parent: &Path,
     folders: &HashSet<PathBuf>,
     weights: &HashMap<PathBuf, f32>,
+    roll: f32,
+) -> Option<PathBuf> {
+    choose_weighted_child_with_bonus(parent, folders, weights, 1., roll)
+}
+
+fn folder_weight(path: &Path, weights: &HashMap<PathBuf, f32>, preferred_bonus: f32) -> f32 {
+    let weight = weights.get(path).copied().unwrap_or(1.);
+    if weight > 1. {
+        weight * preferred_bonus
+    } else {
+        weight
+    }
+}
+
+fn choose_weighted_child_with_bonus(
+    parent: &Path,
+    folders: &HashSet<PathBuf>,
+    weights: &HashMap<PathBuf, f32>,
+    preferred_bonus: f32,
     roll: f32,
 ) -> Option<PathBuf> {
     let mut children: Vec<_> = folders
@@ -159,11 +179,11 @@ fn choose_weighted_child(
     children.sort();
     let total: f32 = children
         .iter()
-        .map(|path| weights.get(*path).copied().unwrap_or(1.))
+        .map(|path| folder_weight(path, weights, preferred_bonus))
         .sum();
     let mut draw = roll * total;
     for path in children {
-        let weight = weights.get(path).copied().unwrap_or(1.);
+        let weight = folder_weight(path, weights, preferred_bonus);
         if draw < weight {
             return Some(path.clone());
         }
@@ -172,18 +192,28 @@ fn choose_weighted_child(
     None
 }
 
+#[cfg(test)]
 fn choose_weighted_target(
     targets: &[PathBuf],
     weights: &HashMap<PathBuf, f32>,
     roll: f32,
 ) -> Option<PathBuf> {
+    choose_weighted_target_with_bonus(targets, weights, 1., roll)
+}
+
+fn choose_weighted_target_with_bonus(
+    targets: &[PathBuf],
+    weights: &HashMap<PathBuf, f32>,
+    preferred_bonus: f32,
+    roll: f32,
+) -> Option<PathBuf> {
     let total: f32 = targets
         .iter()
-        .map(|target| weights.get(target).copied().unwrap_or(1.))
+        .map(|target| folder_weight(target, weights, preferred_bonus))
         .sum();
     let mut draw = roll * total;
     for target in targets {
-        let weight = weights.get(target).copied().unwrap_or(1.);
+        let weight = folder_weight(target, weights, preferred_bonus);
         if draw < weight {
             return Some(target.clone());
         }
@@ -323,6 +353,7 @@ fn random_heading(fish: &mut Fish, speed: f32, rng: &mut impl Rng) {
     let angle = rng.gen_range(0.0..std::f32::consts::TAU);
     fish.vx = angle.cos() * speed;
     fish.vy = angle.sin() * speed;
+    fish.facing_left = fish.vx < -12.;
 }
 
 fn random_desktop_point(
@@ -447,6 +478,7 @@ fn eject_overflow(
 pub struct World {
     pub fish: Vec<Fish>,
     pub food: Vec<Food>,
+    pub bubbles: Vec<Bubble>,
     next_food_id: u64,
     pub feeding_mode: bool,
     pub feeding_timeout: f32,
@@ -492,17 +524,48 @@ impl World {
                 || s.active_end_hour > 23
                 || s.color > 0xffffff
                 || s.sprite.is_empty()
-                || s.sprite.len() > 10
-                || !s.sprite.bytes().all(|b| (32..127).contains(&b))
+                || s.sprite.chars().count() > 12
+                || (!s.roles.is_empty() && s.roles.chars().count() != s.sprite.chars().count())
+                || !s.visual_scale.is_finite()
+                || !(0.5..=2.).contains(&s.visual_scale)
+                || s.accent_color.is_some_and(|color| color > 0xffffff)
+                || s.eye_color.is_some_and(|color| color > 0xffffff)
+                || s.extra_rows.len() > 2
+                || s.extra_rows.iter().any(|row| {
+                    row.glyphs.chars().count() > 12
+                        || (!row.roles.is_empty()
+                            && row.roles.chars().count() != row.glyphs.chars().count())
+                        || row.offset.unsigned_abs() > 2
+                })
+                || s.flare_sprite
+                    .as_ref()
+                    .is_some_and(|sprite| sprite.chars().count() != s.sprite.chars().count())
             {
                 return Err("Invalid species definition".into());
             }
         }
+        if species
+            .iter()
+            .all(|species| species.behavior == BehaviorArchetype::PatrolPredator)
+        {
+            return Err("At least one non-predator species is required".into());
+        }
         let mut rng = rand::thread_rng();
         let hour = circadian::current_local_hour();
+        let mut predators = 0;
         let fish = (0..config.total_fish)
             .map(|id| {
-                let s = &species[id % species.len()];
+                let mut s = &species[id % species.len()];
+                if s.behavior == BehaviorArchetype::PatrolPredator {
+                    if predators == 2 {
+                        s = species
+                            .iter()
+                            .find(|species| species.behavior != BehaviorArchetype::PatrolPredator)
+                            .unwrap();
+                    } else {
+                        predators += 1;
+                    }
+                }
                 let (x, y) = bounds.center();
                 Fish {
                     id,
@@ -520,6 +583,10 @@ impl World {
                     last_portal: None,
                     decision_timer: rng.gen_range(0.0..circadian::HABITAT_DECISION_INTERVAL),
                     offscreen_migration_timer: -migration_phase(id),
+                    facing_left: false,
+                    visual_phase: rng.gen_range(0.0..std::f32::consts::TAU),
+                    flare_timer: 0.,
+                    bubble_timer: rng.gen_range(0.0..12.),
                     habitat_goal: circadian::choose_habitat_goal_with_crowding(
                         circadian::is_species_active(s, hour),
                         0,
@@ -537,6 +604,7 @@ impl World {
         Ok(Self {
             fish,
             food: vec![],
+            bubbles: vec![],
             next_food_id: 0,
             feeding_mode: false,
             feeding_timeout: 0.,
@@ -1483,11 +1551,17 @@ impl World {
                 .find(|species| species.id == fish.species_id)
                 .unwrap();
             let active = circadian::is_species_active(species, hour);
+            let preferred_bonus = physics::behavior_profile(species.behavior).preferred_weight;
             let target = if path == root {
                 let chance = if active { 0.30 } else { 0.70 };
                 (rng.gen::<f32>() < chance)
                     .then(|| {
-                        choose_weighted_target(&closed_portals, &self.preferred_weights, rng.gen())
+                        choose_weighted_target_with_bonus(
+                            &closed_portals,
+                            &self.preferred_weights,
+                            preferred_bonus,
+                            rng.gen(),
+                        )
                     })
                     .flatten()
             } else {
@@ -1507,14 +1581,16 @@ impl World {
                         self.virtual_home.is_some(),
                     )),
                     HabitatGoal::DiveToChild if fish.depth < MAX_CONTAINER_DEPTH => {
-                        choose_weighted_child(
+                        choose_weighted_child_with_bonus(
                             &path,
                             &self.folders,
                             &self.preferred_weights,
+                            preferred_bonus,
                             rng.gen(),
                         )
                         .filter(|child| {
-                            let weight = self.preferred_weights.get(child).copied().unwrap_or(1.);
+                            let weight =
+                                folder_weight(child, &self.preferred_weights, preferred_bonus);
                             rng.gen::<f32>()
                                 < encounter_probability(
                                     self.config.base_dive_probability * weight,
@@ -1580,6 +1656,11 @@ impl World {
 
     fn step_with_rng(&mut self, dt: f32, hour: u32, cursor: (f32, f32), rng: &mut impl Rng) {
         self.advance_offscreen(dt, hour, rng);
+        for bubble in &mut self.bubbles {
+            bubble.age += dt.max(0.);
+            bubble.screen_y -= 18. * dt.max(0.);
+        }
+        self.bubbles.retain(|bubble| bubble.age < 2.4);
         if self.fish.iter().all(|fish| fish.dormant) {
             for food in &mut self.food {
                 physics::update_food(food, dt);
@@ -1635,6 +1716,7 @@ impl World {
                 f.state = FishState::SwimIdle;
             }
             let s = self.species.iter().find(|s| s.id == f.species_id).unwrap();
+            let profile = physics::behavior_profile(s.behavior);
             let active = circadian::is_species_active(s, hour);
             let count = populations
                 .get(f.current_container.as_path())
@@ -1674,10 +1756,11 @@ impl World {
                     && f.habitat_goal == HabitatGoal::DiveToChild
                     && f.depth < MAX_CONTAINER_DEPTH
                 {
-                    if let Some(child) = choose_weighted_child(
+                    if let Some(child) = choose_weighted_child_with_bonus(
                         &f.current_container,
                         &self.folders,
                         &self.preferred_weights,
+                        profile.preferred_weight,
                         rng.gen(),
                     ) {
                         Self::move_to_with_home(f, &child, &self.pools, &root, home);
@@ -1711,6 +1794,16 @@ impl World {
                     let icon = desktop_shelters
                         .iter()
                         .copied()
+                        .map(|(center, weight)| {
+                            (
+                                center,
+                                if weight > 1. {
+                                    weight * profile.preferred_weight
+                                } else {
+                                    weight
+                                },
+                            )
+                        })
                         .min_by(|a, b| {
                             portal_score((f.screen_x, f.screen_y), a.0, a.1)
                                 .total_cmp(&portal_score((f.screen_x, f.screen_y), b.0, b.1))
@@ -1729,10 +1822,11 @@ impl World {
                         .map(|portal| {
                             (
                                 portal.bounds.center(),
-                                self.preferred_weights
-                                    .get(&portal.target)
-                                    .copied()
-                                    .unwrap_or(1.),
+                                folder_weight(
+                                    &portal.target,
+                                    &self.preferred_weights,
+                                    profile.preferred_weight,
+                                ),
                             )
                         })
                         .filter(|&((x, y), _)| {
@@ -1747,6 +1841,26 @@ impl World {
                                 .total_cmp(&portal_score((f.screen_x, f.screen_y), b.0, b.1))
                         })
                         .map(|(center, weight)| (center.0, center.1, weight))
+                } else if s.behavior == BehaviorArchetype::BottomDweller
+                    && f.habitat_goal == HabitatGoal::Stay
+                {
+                    self.portals
+                        .get(&f.owner_window_id)
+                        .into_iter()
+                        .flatten()
+                        .map(|portal| {
+                            (
+                                portal.bounds.center().0,
+                                (portal.bounds.y + portal.bounds.h + 8) as f32,
+                            )
+                        })
+                        .min_by(|a, b| {
+                            (a.0 - f.screen_x)
+                                .hypot(a.1 - f.screen_y)
+                                .total_cmp(&(b.0 - f.screen_x).hypot(b.1 - f.screen_y))
+                        })
+                        .filter(|&(x, y)| (x - f.screen_x).hypot(y - f.screen_y) < 150.)
+                        .map(|(x, y)| (x, y, 0.18))
                 } else {
                     None
                 };
@@ -1763,18 +1877,34 @@ impl World {
             let previous = (f.screen_x, f.screen_y);
             physics::steer(
                 f,
+                s,
                 &physics::Neighbors {
                     fish: &peers,
+                    species: &self.species,
                     food: &self.food,
                     tanks: &connected,
                     pools: &self.pools,
                 },
+                tank_bounds,
                 focused_cursor,
                 self.config.cursor_flee_radius,
                 s.base_speed * 25.,
                 attraction,
                 dt,
             );
+            f.bubble_timer += dt.max(0.);
+            if f.bubble_timer >= 10. {
+                f.bubble_timer = 0.;
+                if self.bubbles.len() < 48 && rng.gen::<f32>() < 0.3 {
+                    self.bubbles.push(Bubble {
+                        screen_x: f.screen_x,
+                        screen_y: f.screen_y - 8.,
+                        age: 0.,
+                        owner_window_id: f.owner_window_id,
+                        current_container: f.current_container.clone(),
+                    });
+                }
+            }
             if let Some((pool, inside, outside)) = gateway {
                 if f.depth == 0
                     && f.habitat_goal == HabitatGoal::DiveToChild
@@ -1846,11 +1976,11 @@ impl World {
                                     self.config.base_dive_probability.max(0.85)
                                 } else {
                                     self.config.base_dive_probability
-                                } * self
-                                    .preferred_weights
-                                    .get(&portal.target)
-                                    .copied()
-                                    .unwrap_or(1.),
+                                } * folder_weight(
+                                    &portal.target,
+                                    &self.preferred_weights,
+                                    profile.preferred_weight,
+                                ),
                                 f.depth,
                                 active,
                                 dt,
@@ -2204,6 +2334,21 @@ mod tests {
         }
         world
     }
+    #[test]
+    fn predator_population_is_capped_at_two() {
+        let world = world();
+        let count = world
+            .fish
+            .iter()
+            .filter(|fish| {
+                world.species.iter().any(|species| {
+                    species.id == fish.species_id
+                        && species.behavior == BehaviorArchetype::PatrolPredator
+                })
+            })
+            .count();
+        assert_eq!(count, 2);
+    }
     fn quiet_world() -> World {
         let mut w = world();
         for f in &mut w.fish[1..] {
@@ -2307,6 +2452,10 @@ mod tests {
         assert_eq!(
             choose_weighted_target(&targets, &weights, 0.05),
             Some(ordinary)
+        );
+        assert_eq!(
+            choose_weighted_target_with_bonus(&targets, &weights, 2., 0.08),
+            Some(bookmark.clone())
         );
         assert_eq!(
             choose_weighted_target(&targets, &weights, 0.2),

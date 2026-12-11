@@ -1,6 +1,6 @@
 # khoai-fish
 
-A Rust 2021 ASCII aquarium overlay for Linux X11. The simulation is independent
+A Rust 2021 aquarium overlay for Linux X11. The simulation is independent
 of the desktop backend; Windows has an explicit, nonfunctional porting stub.
 
 ## Build and run
@@ -26,10 +26,11 @@ Defaults are embedded in the executable; to use edited assets explicitly:
 ./target/release/khoai-fish --config assets/config.json --species assets/species.json
 ```
 
-The default is 75 fish at 30 FPS. Configuration accepts 50-100 fish and 1-120 FPS.
-Species IDs must be unique. Each species has one right-facing `sprite` of 1-10
-printable ASCII characters; the renderer rotates its characters with velocity.
-Add species records to expand the aquarium (including 50 species). Speeds are
+The default is 75 fish, capped at 20 active FPS. Configuration accepts 50-100 fish and 1-120 FPS.
+Species IDs must be unique. Each species has a right-facing Unicode `sprite`,
+optional `extra_rows`, per-glyph `roles`, a `behavior` archetype, and a
+`visual_scale`. The renderer waves and tilts glyph positions while keeping each
+glyph upright. Add species records to expand the aquarium. Speeds are
 scaled by 25 to screen pixels per second. Stop with Ctrl-C or SIGTERM.
 
 ## Window diagnostics
@@ -145,9 +146,9 @@ uses the X11 root rectangle as its screen boundary.
 
 `src/core` owns species, circadian rules, boids, food, and container ownership.
 `src/platform` defines renderer, window tracker, and watcher traits. Linux uses
-one 32-bit ARGB override-redirect window, a transparent color buffer, and the X11
-fixed font. XRender confirms the visual's alpha channel. Each frame clears the
-buffer to transparent zero, draws opaque glyphs, and copies the complete frame.
+one 32-bit ARGB override-redirect window and a transparent color buffer. XRender
+confirms the visual's alpha channel and batches cached glyph masks by color.
+Each frame clears and copies only dirty sprite rectangles.
 The input shape remains empty; the ARGB window never uses a bounding shape.
 Servers without an ARGB visual use the one-bit XShape rendering fallback. Windows implements the same traits with explicit TODO errors.
 

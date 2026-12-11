@@ -39,9 +39,25 @@ struct RenderBatch {
     raster_pixmap: u32,
     raster_gc: u32,
     uploaded: [bool; 128],
+    uploaded_procedural: HashSet<u32>,
     sources: HashMap<u32, u32>,
-    queued: Vec<(u32, i16, i16, u8)>,
+    queued: Vec<(u32, i16, i16, u32)>,
     commands: Vec<u8>,
+}
+
+struct GlyphRaster {
+    width: u16,
+    height: u16,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct PlacedGlyph {
+    x: i16,
+    y: i16,
+    glyph_id: u32,
+    color: u32,
+    rect: Rect,
 }
 
 #[derive(Clone, Copy)]
@@ -207,15 +223,6 @@ fn merge_dirty(rects: &mut Vec<Rect>) {
     }
 }
 
-fn unit_heading(vx: f32, vy: f32) -> (f32, f32) {
-    let speed = vx.hypot(vy);
-    if !speed.is_finite() || speed < 0.001 {
-        (1., 0.)
-    } else {
-        (vx / speed, vy / speed)
-    }
-}
-
 fn rotated_offset(index: usize, len: usize, advance: f32, heading: (f32, f32)) -> (f32, f32) {
     let re = (index as f32 - (len as f32 - 1.) * 0.5) * advance;
     let im = 0.;
@@ -225,70 +232,148 @@ fn rotated_offset(index: usize, len: usize, advance: f32, heading: (f32, f32)) -
     )
 }
 
-fn oriented_glyph(glyph: u8, heading: (f32, f32)) -> u8 {
-    let (x, y) = heading;
-    let vertical = y.abs() > x.abs();
-    let diagonal = y.abs() > x.abs() * 0.5 && x.abs() > y.abs() * 0.5;
-    let slope = if x * y >= 0. { b'\\' } else { b'/' };
-    if vertical {
-        match glyph {
-            b'>' => {
-                if y > 0. {
-                    b'v'
-                } else {
-                    b'^'
-                }
+const MAX_VISUAL_SLOPE: f32 = 0.7812856;
+
+fn visual_heading(vx: f32, vy: f32, facing_left: bool) -> (f32, f32) {
+    let slope = (vy / vx.abs().max(12.)).clamp(-MAX_VISUAL_SLOPE, MAX_VISUAL_SLOPE);
+    let magnitude = (1. + slope * slope).sqrt();
+    (
+        (if facing_left { -1. } else { 1. }) / magnitude,
+        slope / magnitude,
+    )
+}
+
+fn mirrored_glyph(glyph: char, left: bool) -> char {
+    if !left {
+        return glyph;
+    }
+    match glyph {
+        '❯' => '❮',
+        '❮' => '❯',
+        '◢' => '◣',
+        '◣' => '◢',
+        '>' => '<',
+        '<' => '>',
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '/' => '\\',
+        '\\' => '/',
+        glyph if (0x2800..=0x28ff).contains(&(glyph as u32)) => {
+            let bits = glyph as u32 - 0x2800;
+            let mut mirrored = 0;
+            for (a, b) in [(0, 3), (1, 4), (2, 5), (6, 7)] {
+                mirrored |= ((bits >> a) & 1) << b;
+                mirrored |= ((bits >> b) & 1) << a;
             }
-            b'<' => {
-                if y > 0. {
-                    b'^'
-                } else {
-                    b'v'
-                }
-            }
-            b'(' | b')' | b'[' | b']' => b'|',
-            b'-' | b'=' | b'/' | b'\\' => {
-                if diagonal {
-                    slope
-                } else {
-                    b'|'
-                }
-            }
-            _ => glyph,
+            char::from_u32(0x2800 + mirrored).unwrap_or(glyph)
         }
-    } else if diagonal {
-        match glyph {
-            b'>' => {
-                if x < 0. {
-                    b'<'
-                } else {
-                    b'>'
-                }
-            }
-            b'<' => {
-                if x < 0. {
-                    b'>'
-                } else {
-                    b'<'
-                }
-            }
-            b'(' | b')' | b'[' | b']' | b'-' | b'=' | b'/' | b'\\' => slope,
-            _ => glyph,
-        }
-    } else if x < 0. {
-        match glyph {
-            b'>' => b'<',
-            b'<' => b'>',
-            b'(' => b')',
-            b')' => b'(',
-            b'[' => b']',
-            b']' => b'[',
-            b'/' => b'\\',
-            b'\\' => b'/',
-            _ => glyph,
-        }
+        _ => glyph,
+    }
+}
+
+fn scale_bucket(scale: f32) -> u8 {
+    if scale < 0.875 {
+        0
+    } else if scale < 1.2 {
+        1
     } else {
-        glyph
+        2
+    }
+}
+
+fn bucket_scale(bucket: u8) -> f32 {
+    [0.75, 1., 1.45][bucket as usize]
+}
+
+fn procedural_glyph_id(glyph: char, bucket: u8) -> u32 {
+    0x110000 + (u32::from(bucket) << 21) + glyph as u32
+}
+
+fn wave_anchor_offset(
+    index: usize,
+    len: usize,
+    advance: f32,
+    row: f32,
+    phase: f32,
+    heading: (f32, f32),
+) -> (f32, f32) {
+    let (x, y) = rotated_offset(index, len, advance, heading);
+    let local_x = (index as f32 - (len as f32 - 1.) * 0.5) * advance;
+    let tail = 1. + 1.4 * (1. - index as f32 / len.max(1) as f32);
+    let wave = (phase * 8. - local_x * 0.17).sin() * tail;
+    (x - (row + wave) * heading.1, y + (row + wave) * heading.0)
+}
+
+fn procedural_ink(glyph: char, x: f32, y: f32) -> bool {
+    let near = |value: f32, target: f32, width: f32| (value - target).abs() < width;
+    if (0x2800..=0x28ff).contains(&(glyph as u32)) {
+        let bits = glyph as u32 - 0x2800;
+        for (bit, cx, cy) in [
+            (0, -0.45, -0.72),
+            (1, -0.45, -0.24),
+            (2, -0.45, 0.24),
+            (6, -0.45, 0.72),
+            (3, 0.45, -0.72),
+            (4, 0.45, -0.24),
+            (5, 0.45, 0.24),
+            (7, 0.45, 0.72),
+        ] {
+            if bits & (1 << bit) != 0 && (x - cx).powi(2) + (y - cy).powi(2) < 0.07 {
+                return true;
+            }
+        }
+        return false;
+    }
+    match glyph {
+        '◢' => x + y > -0.25 && x < 0.85 && y < 0.85,
+        '◣' => -x + y > -0.25 && x > -0.85 && y < 0.85,
+        '◈' => (x.abs() + y.abs() < 0.95) && (x.abs() + y.abs() > 0.35),
+        '❯' | '>' => near(x, 0.6 - y.abs() * 1.15, 0.19),
+        '❮' | '<' => near(x, -0.6 + y.abs() * 1.15, 0.19),
+        '≈' => {
+            near(y, -0.34 + (x * 5.).sin() * 0.15, 0.15)
+                || near(y, 0.34 + (x * 5.).sin() * 0.15, 0.15)
+        }
+        '•' | '*' => x * x + y * y < 0.33,
+        '·' | '.' => x * x + y * y < 0.12,
+        '°' => {
+            let r = x * x + y * y;
+            r > 0.14 && r < 0.35
+        }
+        '▰' => x.abs() < 0.85 && y.abs() < 0.55,
+        '-' => y.abs() < 0.14,
+        '=' => near(y, -0.28, 0.13) || near(y, 0.28, 0.13),
+        '/' => (x + y).abs() < 0.18,
+        '\\' => (x - y).abs() < 0.18,
+        '(' => (x + 0.35 + 0.25 * y * y).abs() < 0.16,
+        ')' => (x - 0.35 - 0.25 * y * y).abs() < 0.16,
+        _ => x.abs() < 0.6 && y.abs() < 0.6,
+    }
+}
+
+fn make_glyph_raster(glyph: char, bucket: u8) -> GlyphRaster {
+    let side = (12. * bucket_scale(bucket)).round() as u16;
+    let stride = usize::from(side).div_ceil(4) * 4;
+    let mut data = vec![0; stride * usize::from(side)];
+    for py in 0..usize::from(side) {
+        for px in 0..usize::from(side) {
+            let mut coverage = 0_u16;
+            for sy in 0..3 {
+                for sx in 0..3 {
+                    let x = ((px as f32 + (sx as f32 + 0.5) / 3.) / side as f32) * 2. - 1.;
+                    let y = ((py as f32 + (sy as f32 + 0.5) / 3.) / side as f32) * 2. - 1.;
+                    coverage += u16::from(procedural_ink(glyph, x, y));
+                }
+            }
+            data[py * stride + px] = (coverage * 255 / 9) as u8;
+        }
+    }
+    GlyphRaster {
+        width: side,
+        height: side,
+        data,
     }
 }
 
@@ -520,6 +605,8 @@ pub struct LinuxOverlay {
     font: u32,
     glyph_bounds: [Option<TextBounds>; 128],
     char_advance_px: f32,
+    glyph_rasters: HashMap<u32, GlyphRaster>,
+    raster_rect_scratch: Vec<Rectangle>,
     clip_scratch: Vec<Rectangle>,
     prev_dirty_rects: Vec<Rect>,
     curr_dirty_rects: Vec<Rect>,
@@ -747,6 +834,7 @@ impl LinuxOverlay {
                     raster_pixmap,
                     raster_gc,
                     uploaded: [false; 128],
+                    uploaded_procedural: HashSet::new(),
                     sources: HashMap::new(),
                     queued: Vec::new(),
                     commands: Vec::new(),
@@ -857,6 +945,8 @@ impl LinuxOverlay {
             font,
             glyph_bounds: [None; 128],
             char_advance_px,
+            glyph_rasters: HashMap::new(),
+            raster_rect_scratch: Vec::new(),
             clip_scratch: Vec::new(),
             prev_dirty_rects: Vec::new(),
             curr_dirty_rects: Vec::new(),
@@ -937,6 +1027,163 @@ impl LinuxOverlay {
         )))
     }
 
+    fn procedural_placement(
+        &mut self,
+        x: f32,
+        y: f32,
+        glyph: char,
+        bucket: u8,
+        color: u32,
+    ) -> Option<PlacedGlyph> {
+        let (x, y) = drawing_position(self.bounds, x, y)?;
+        let glyph_id = procedural_glyph_id(glyph, bucket);
+        let raster = self
+            .glyph_rasters
+            .entry(glyph_id)
+            .or_insert_with(|| make_glyph_raster(glyph, bucket));
+        Some(PlacedGlyph {
+            x,
+            y,
+            glyph_id,
+            color,
+            rect: Rect {
+                x: i32::from(x) - i32::from(raster.width / 2),
+                y: i32::from(y) - i32::from(raster.height / 2),
+                w: i32::from(raster.width),
+                h: i32::from(raster.height),
+            },
+        })
+    }
+
+    fn fish_layout(
+        &mut self,
+        fish: &Fish,
+        species: &Species,
+    ) -> Option<([Option<PlacedGlyph>; 36], usize, Rect)> {
+        let mut placed = [None; 36];
+        let mut count = 0;
+        let mut bounds = None;
+        let heading = visual_heading(fish.vx, fish.vy, fish.facing_left);
+        let bucket = scale_bucket(species.visual_scale);
+        let scale = bucket_scale(bucket);
+        let primary = if fish.flare_timer > 0. {
+            species.flare_sprite.as_deref().unwrap_or(&species.sprite)
+        } else {
+            &species.sprite
+        };
+        let rows = std::iter::once((0_i8, primary, species.roles.as_str())).chain(
+            species
+                .extra_rows
+                .iter()
+                .map(|row| (row.offset, row.glyphs.as_str(), row.roles.as_str())),
+        );
+        for (row, glyphs, roles) in rows {
+            let len = glyphs.chars().count();
+            for (index, glyph) in glyphs.chars().enumerate() {
+                if glyph == ' ' || count == placed.len() {
+                    continue;
+                }
+                let glyph = mirrored_glyph(glyph, fish.facing_left);
+                let (dx, dy) = wave_anchor_offset(
+                    index,
+                    len,
+                    self.char_advance_px * scale,
+                    row as f32 * 10. * scale,
+                    fish.visual_phase,
+                    heading,
+                );
+                let role = roles.as_bytes().get(index).copied().unwrap_or(b'B');
+                let color = match role {
+                    b'T' => 0x98000000 | species.color,
+                    b'A' => 0xff000000 | species.accent_color.unwrap_or(species.color),
+                    b'E' => 0xff000000 | species.eye_color.unwrap_or(0xffffff),
+                    _ => 0xff000000 | species.color,
+                };
+                if let Some(item) = self.procedural_placement(
+                    fish.screen_x + dx,
+                    fish.screen_y + dy,
+                    glyph,
+                    bucket,
+                    color,
+                ) {
+                    bounds =
+                        Some(bounds.map_or(item.rect, |previous| rect_union(previous, item.rect)));
+                    placed[count] = Some(item);
+                    count += 1;
+                }
+            }
+        }
+        bounds.map(|bounds| (placed, count, bounds))
+    }
+
+    fn draw_procedural_layout(
+        &mut self,
+        placed: &[Option<PlacedGlyph>],
+        count: usize,
+        bounds: Rect,
+        regions: &[Rect],
+    ) -> Result<Option<Rect>> {
+        let Some(drawn) = self.clip_sprite(bounds, regions) else {
+            return Ok(None);
+        };
+        self.conn
+            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &self.clip_scratch)?;
+        if let Some(mask) = &self.fallback {
+            self.conn.set_clip_rectangles(
+                ClipOrdering::UNSORTED,
+                mask.gc,
+                0,
+                0,
+                &self.clip_scratch,
+            )?;
+        }
+        for item in placed[..count].iter().flatten() {
+            let raster = &self.glyph_rasters[&item.glyph_id];
+            let stride = usize::from(raster.width).div_ceil(4) * 4;
+            self.raster_rect_scratch.clear();
+            for y in 0..usize::from(raster.height) {
+                let pixel_y = item.rect.y + y as i32;
+                if pixel_y < 0 || pixel_y >= self.bounds.h || pixel_y > i32::from(i16::MAX) {
+                    continue;
+                }
+                let mut x = 0;
+                while x < usize::from(raster.width) {
+                    if raster.data[y * stride + x] < 96 {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < usize::from(raster.width) && raster.data[y * stride + x] >= 96 {
+                        x += 1;
+                    }
+                    let left = (item.rect.x + start as i32).max(0);
+                    let right = (item.rect.x + x as i32)
+                        .min(self.bounds.w)
+                        .min(i32::from(i16::MAX) + 1);
+                    if right > left {
+                        self.raster_rect_scratch.push(Rectangle {
+                            x: left as i16,
+                            y: pixel_y as i16,
+                            width: (right - left) as u16,
+                            height: 1,
+                        });
+                    }
+                }
+            }
+            self.conn.change_gc(
+                self.gc,
+                &ChangeGCAux::new().foreground(self.pixel(item.color & 0xffffff)),
+            )?;
+            self.conn
+                .poly_fill_rectangle(self.back_pixmap, self.gc, &self.raster_rect_scratch)?;
+            if let Some(mask) = &self.fallback {
+                self.conn
+                    .poly_fill_rectangle(mask.pixmap, mask.gc, &self.raster_rect_scratch)?;
+            }
+        }
+        Ok(Some(drawn))
+    }
+
     fn clip_sprite(&mut self, rect: Rect, regions: &[Rect]) -> Option<Rect> {
         self.clip_scratch.clear();
         let mut drawn = None;
@@ -1004,55 +1251,10 @@ impl LinuxOverlay {
         species: &Species,
         regions: &[Rect],
     ) -> Result<Option<Rect>> {
-        let heading = unit_heading(fish.vx, fish.vy);
-        let sprite = species.sprite.as_bytes();
-        let mut glyphs = [(0_i16, 0_i16, 0_u8); 10];
-        let mut count = 0;
-        let mut bounds = None;
-        for (index, &glyph) in sprite.iter().enumerate() {
-            let (dx, dy) = rotated_offset(index, sprite.len(), self.char_advance_px, heading);
-            let glyph = oriented_glyph(glyph, heading);
-            if let Some((x, y, rect)) =
-                self.glyph_placement(fish.screen_x + dx, fish.screen_y + dy, glyph)?
-            {
-                glyphs[count] = (x, y, glyph);
-                count += 1;
-                bounds = Some(bounds.map_or(rect, |previous| rect_union(previous, rect)));
-            }
-        }
-        let Some(bounds) = bounds else {
+        let Some((placed, count, bounds)) = self.fish_layout(fish, species) else {
             return Ok(None);
         };
-        let Some(drawn) = self.clip_sprite(bounds, regions) else {
-            return Ok(None);
-        };
-        self.conn
-            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &self.clip_scratch)?;
-        self.conn.change_gc(
-            self.gc,
-            &ChangeGCAux::new()
-                .function(GX::COPY)
-                .plane_mask(u32::MAX)
-                .foreground(self.pixel(species.color)),
-        )?;
-        if let Some(mask) = &self.fallback {
-            self.conn.set_clip_rectangles(
-                ClipOrdering::UNSORTED,
-                mask.gc,
-                0,
-                0,
-                &self.clip_scratch,
-            )?;
-        }
-        for &(x, y, glyph) in &glyphs[..count] {
-            let item = [1, 0, glyph];
-            if let Some(mask) = &self.fallback {
-                self.conn.poly_text8(mask.pixmap, mask.gc, x, y, &item)?;
-            }
-            self.conn
-                .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
-        }
-        Ok(Some(drawn))
+        self.draw_procedural_layout(&placed, count, bounds, regions)
     }
 
     fn ensure_render_glyph(&mut self, glyph: u8) -> Result<()> {
@@ -1133,29 +1335,48 @@ impl LinuxOverlay {
         Ok(())
     }
 
+    fn ensure_procedural_glyph(&mut self, glyph_id: u32) -> Result<()> {
+        if self
+            .render_batch
+            .as_ref()
+            .unwrap()
+            .uploaded_procedural
+            .contains(&glyph_id)
+        {
+            return Ok(());
+        }
+        let raster = &self.glyph_rasters[&glyph_id];
+        let glyphset = self.render_batch.as_ref().unwrap().glyphset;
+        self.conn
+            .render_add_glyphs(
+                glyphset,
+                &[glyph_id],
+                &[render::Glyphinfo {
+                    width: raster.width,
+                    height: raster.height,
+                    x: (raster.width / 2) as i16,
+                    y: (raster.height / 2) as i16,
+                    x_off: 0,
+                    y_off: 0,
+                }],
+                &raster.data,
+            )?
+            .check()?;
+        self.render_batch
+            .as_mut()
+            .unwrap()
+            .uploaded_procedural
+            .insert(glyph_id);
+        Ok(())
+    }
+
     fn queue_render_fish(
         &mut self,
         fish: &Fish,
         species: &Species,
         regions: &[Rect],
     ) -> Result<Option<Rect>> {
-        let heading = unit_heading(fish.vx, fish.vy);
-        let sprite = species.sprite.as_bytes();
-        let mut glyphs = [(0_i16, 0_i16, 0_u8); 10];
-        let mut count = 0;
-        let mut bounds = None;
-        for (index, &glyph) in sprite.iter().enumerate() {
-            let (dx, dy) = rotated_offset(index, sprite.len(), self.char_advance_px, heading);
-            let glyph = oriented_glyph(glyph, heading);
-            if let Some((x, y, rect)) =
-                self.glyph_placement(fish.screen_x + dx, fish.screen_y + dy, glyph)?
-            {
-                glyphs[count] = (x, y, glyph);
-                count += 1;
-                bounds = Some(bounds.map_or(rect, |previous| rect_union(previous, rect)));
-            }
-        }
-        let Some(bounds) = bounds else {
+        let Some((placed, count, bounds)) = self.fish_layout(fish, species) else {
             return Ok(None);
         };
         let contained = regions.iter().any(|region| {
@@ -1165,17 +1386,48 @@ impl LinuxOverlay {
                 && bounds.y + bounds.h <= region.y + region.h
         });
         if !contained {
-            return self.draw_fish(fish, species, regions);
+            return self.draw_procedural_layout(&placed, count, bounds, regions);
         }
-        for &(x, y, glyph) in &glyphs[..count] {
-            self.ensure_render_glyph(glyph)?;
-            self.render_batch
-                .as_mut()
-                .unwrap()
-                .queued
-                .push((species.color, x, y, glyph));
+        for item in placed[..count].iter().flatten() {
+            self.ensure_procedural_glyph(item.glyph_id)?;
+            self.render_batch.as_mut().unwrap().queued.push((
+                item.color,
+                item.x,
+                item.y,
+                item.glyph_id,
+            ));
         }
         Ok(Some(bounds))
+    }
+
+    fn queue_procedural_glyph(
+        &mut self,
+        x: f32,
+        y: f32,
+        glyph: char,
+        bucket: u8,
+        color: u32,
+        regions: &[Rect],
+    ) -> Result<Option<Rect>> {
+        let Some(item) = self.procedural_placement(x, y, glyph, bucket, color) else {
+            return Ok(None);
+        };
+        let contained = regions.iter().any(|region| {
+            item.rect.x >= region.x
+                && item.rect.y >= region.y
+                && item.rect.x + item.rect.w <= region.x + region.w
+                && item.rect.y + item.rect.h <= region.y + region.h
+        });
+        if self.render_batch.is_none() || !contained {
+            return self.draw_procedural_layout(&[Some(item)], 1, item.rect, regions);
+        }
+        self.ensure_procedural_glyph(item.glyph_id)?;
+        self.render_batch
+            .as_mut()
+            .unwrap()
+            .queued
+            .push((color, item.x, item.y, item.glyph_id));
+        Ok(Some(item.rect))
     }
 
     fn queue_render_glyph(
@@ -1203,7 +1455,7 @@ impl LinuxOverlay {
             .as_mut()
             .unwrap()
             .queued
-            .push((color, x, y, glyph));
+            .push((color, x, y, glyph as u32));
         Ok(Some(rect))
     }
 
@@ -1221,7 +1473,15 @@ impl LinuxOverlay {
                 picture
             } else {
                 let picture = self.conn.generate_id()?;
-                let channel = |shift| (((color >> shift) & 255_u32) as u16) * 257;
+                let rgba = if color >> 24 == 0 {
+                    color | 0xff000000
+                } else {
+                    color
+                };
+                let alpha = (rgba >> 24) & 255_u32;
+                let channel = |shift| {
+                    ((((rgba >> shift) & 255_u32) * alpha + 127_u32) / 255_u32) as u16 * 257
+                };
                 self.conn
                     .render_create_solid_fill(
                         picture,
@@ -1229,7 +1489,7 @@ impl LinuxOverlay {
                             red: channel(16),
                             green: channel(8),
                             blue: channel(0),
-                            alpha: u16::MAX,
+                            alpha: (alpha as u16) * 257,
                         },
                     )?
                     .check()?;
@@ -1244,12 +1504,12 @@ impl LinuxOverlay {
                 batch.commands.extend_from_slice(&[1, 0, 0, 0]);
                 batch.commands.extend_from_slice(&dx.to_ne_bytes());
                 batch.commands.extend_from_slice(&dy.to_ne_bytes());
-                batch.commands.extend_from_slice(&[glyph, 0, 0, 0]);
+                batch.commands.extend_from_slice(&glyph.to_ne_bytes());
                 last_x = i32::from(x);
                 last_y = i32::from(y);
             }
-            self.conn.render_composite_glyphs8(
-                render::PictOp::SRC,
+            self.conn.render_composite_glyphs32(
+                render::PictOp::OVER,
                 source,
                 batch.dst_picture,
                 x11rb::NONE,
@@ -1513,6 +1773,34 @@ impl OverlayRenderer for LinuxOverlay {
                 if let Some(rect) = padded_dirty(self.bounds, rect) {
                     self.curr_dirty_rects.push(rect);
                 }
+            }
+        }
+        for bubble in &world.bubbles {
+            let owner = bubble.owner_window_id;
+            let valid = world.pools.iter().any(|pool| {
+                pool.window_id == owner
+                    && pool.target_path == bubble.current_container
+                    && !pool.is_minimized
+            });
+            if !valid {
+                continue;
+            }
+            let regions = world.visible_regions(owner);
+            if regions.is_empty() {
+                continue;
+            }
+            let alpha = ((1. - bubble.age / 2.4) * 144.).clamp(1., 144.) as u32;
+            let glyph = if bubble.age < 1.2 { '°' } else { '·' };
+            let drawn = self.queue_procedural_glyph(
+                bubble.screen_x,
+                bubble.screen_y,
+                glyph,
+                0,
+                (alpha << 24) | 0xb8e9ff,
+                regions,
+            )?;
+            if let Some(rect) = drawn.and_then(|rect| padded_dirty(self.bounds, rect)) {
+                self.curr_dirty_rects.push(rect);
             }
         }
         if self.render_batch.is_some() {
@@ -2650,21 +2938,31 @@ mod tests {
     }
 
     #[test]
-    fn sprite_heading_rotates_character_centers_and_faces_forward() {
-        assert_eq!(unit_heading(0., 0.), (1., 0.));
-        assert_eq!(unit_heading(3., 4.), (0.6, 0.8));
+    fn sprite_wave_pitch_and_mirroring_keep_glyphs_upright() {
         assert_eq!(rotated_offset(0, 3, 6., (1., 0.)), (-6., 0.));
-        assert_eq!(rotated_offset(2, 3, 6., (-1., 0.)), (-6., 0.));
-        assert_eq!(rotated_offset(2, 3, 6., (0., 1.)), (0., 6.));
-        assert_eq!(rotated_offset(1, 3, 6., (0., -1.)), (0., 0.));
-        assert_eq!(oriented_glyph(b'>', (-1., 0.)), b'<');
-        assert_eq!(oriented_glyph(b')', (-1., 0.)), b'(');
-        assert_eq!(oriented_glyph(b'[', (-1., 0.)), b']');
-        assert_eq!(oriented_glyph(b'>', (0., 1.)), b'v');
-        assert_eq!(oriented_glyph(b'<', (0., -1.)), b'v');
-        assert_eq!(oriented_glyph(b'=', (0., 1.)), b'|');
-        assert_eq!(oriented_glyph(b')', (0.7, 0.7)), b'\\');
-        assert_eq!(oriented_glyph(b'-', (-0.7, 0.7)), b'/');
+        let up = visual_heading(0., -100., false);
+        let down_left = visual_heading(-1., 100., true);
+        assert!(up.1 / up.0 >= -MAX_VISUAL_SLOPE - 1e-5);
+        assert!((down_left.1 / down_left.0).abs() <= MAX_VISUAL_SLOPE + 1e-5);
+        assert!(up.0.abs() > 0.7 && down_left.0.abs() > 0.7);
+        assert_eq!(mirrored_glyph('❯', true), '❮');
+        assert_eq!(mirrored_glyph('◢', true), '◣');
+        assert_eq!(mirrored_glyph('❯', false), '❯');
+        assert_ne!(
+            wave_anchor_offset(0, 5, 6., 0., 0., up),
+            wave_anchor_offset(0, 5, 6., 0., 0.2, up)
+        );
+        assert_eq!(scale_bucket(0.75), 0);
+        assert_eq!(scale_bucket(1.0), 1);
+        assert_eq!(scale_bucket(1.45), 2);
+        assert_ne!(
+            procedural_glyph_id('\u{20000}', 0),
+            procedural_glyph_id('\0', 1)
+        );
+        assert!(make_glyph_raster('◈', 2)
+            .data
+            .iter()
+            .any(|&alpha| alpha > 0));
     }
 
     // Protocol tests inspect controlled synthetic X11 windows, not desktop coverage.

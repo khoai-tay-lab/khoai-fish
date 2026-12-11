@@ -3,8 +3,73 @@ pub const FOOD_LIFETIME: f32 = 20.;
 const FOOD_GRAVITY: f32 = 190.;
 const FORAGE_SPEED_MULTIPLIER: f32 = 1.85;
 
+#[derive(Clone, Copy)]
+pub struct BehaviorProfile {
+    pub cohesion: f32,
+    pub alignment: f32,
+    pub turning: f32,
+    pub cursor_radius: f32,
+    pub cursor_force: f32,
+    pub preferred_weight: f32,
+}
+
+pub fn behavior_profile(behavior: BehaviorArchetype) -> BehaviorProfile {
+    match behavior {
+        BehaviorArchetype::Schooling => BehaviorProfile {
+            cohesion: 2.2,
+            alignment: 1.8,
+            turning: 1.4,
+            cursor_radius: 1.3,
+            cursor_force: 12.,
+            preferred_weight: 1.,
+        },
+        BehaviorArchetype::GracefulCruiser => BehaviorProfile {
+            cohesion: 0.5,
+            alignment: 0.5,
+            turning: 0.38,
+            cursor_radius: 0.75,
+            cursor_force: 4.,
+            preferred_weight: 2.,
+        },
+        BehaviorArchetype::Territorial => BehaviorProfile {
+            cohesion: 0.,
+            alignment: 0.,
+            turning: 1.,
+            cursor_radius: 1.,
+            cursor_force: 7.,
+            preferred_weight: 1.,
+        },
+        BehaviorArchetype::BottomDweller => BehaviorProfile {
+            cohesion: 0.35,
+            alignment: 0.5,
+            turning: 0.75,
+            cursor_radius: 0.9,
+            cursor_force: 5.,
+            preferred_weight: 1.,
+        },
+        BehaviorArchetype::PatrolPredator => BehaviorProfile {
+            cohesion: 0.1,
+            alignment: 0.2,
+            turning: 0.3,
+            cursor_radius: 0.6,
+            cursor_force: 3.,
+            preferred_weight: 1.,
+        },
+    }
+}
+
+pub fn update_facing(fish: &mut Fish) {
+    if fish.vx > 12. {
+        fish.facing_left = false;
+    }
+    if fish.vx < -12. {
+        fish.facing_left = true;
+    }
+}
+
 pub struct Neighbors<'a> {
     pub fish: &'a [Fish],
+    pub species: &'a [Species],
     pub food: &'a [Food],
     pub tanks: &'a [u64],
     pub pools: &'a [WindowPool],
@@ -88,13 +153,18 @@ pub fn connected_windows(owner: u64, pools: &[WindowPool]) -> Vec<u64> {
 
 pub fn steer(
     f: &mut Fish,
+    species: &Species,
     neighbors: &Neighbors<'_>,
+    bounds: Rect,
     cursor: Option<(f32, f32)>,
     radius: f32,
     speed: f32,
     attraction: Option<(f32, f32, f32)>,
     dt: f32,
 ) {
+    let profile = behavior_profile(species.behavior);
+    f.visual_phase += dt.max(0.);
+    f.flare_timer = (f.flare_timer - dt.max(0.)).max(0.);
     if f.state == FishState::Evacuate {
         f.target_food_id = None;
         f.screen_x += f.vx * dt;
@@ -102,9 +172,11 @@ pub fn steer(
         let decay = (-0.6 * dt).exp();
         f.vx *= decay;
         f.vy *= decay;
+        update_facing(f);
         return;
     }
     let (mut ax, mut ay, mut cx, mut cy, mut vx, mut vy, mut n) = (0., 0., 0., 0., 0., 0., 0.);
+    let mut intruder = false;
     for p in neighbors
         .fish
         .iter()
@@ -114,6 +186,7 @@ pub fn steer(
         let dy = f.screen_y - p.screen_y;
         let d2 = dx * dx + dy * dy;
         if d2 < 10000. {
+            intruder |= d2 < 3600.;
             cx += p.screen_x;
             cy += p.screen_y;
             vx += p.vx;
@@ -123,11 +196,33 @@ pub fn steer(
                 ax += dx / d2.max(1.) * 900.;
                 ay += dy / d2.max(1.) * 900.;
             }
+            if species.visual_scale < 1.
+                && neighbors.species.iter().any(|kind| {
+                    kind.id == p.species_id && kind.behavior == BehaviorArchetype::PatrolPredator
+                })
+            {
+                ax += dx / d2.max(1.) * 1800.;
+                ay += dy / d2.max(1.) * 1800.;
+            }
         }
     }
     if n > 0. {
-        ax += (cx / n - f.screen_x) * 0.15 + (vx / n - f.vx) * 0.5;
-        ay += (cy / n - f.screen_y) * 0.15 + (vy / n - f.vy) * 0.5;
+        ax += (cx / n - f.screen_x) * 0.15 * profile.cohesion
+            + (vx / n - f.vx) * 0.5 * profile.alignment;
+        ay += (cy / n - f.screen_y) * 0.15 * profile.cohesion
+            + (vy / n - f.vy) * 0.5 * profile.alignment;
+    }
+    if species.behavior == BehaviorArchetype::Territorial {
+        if intruder {
+            f.flare_timer = 0.8;
+        }
+        let zone_x = bounds.x as f32 + bounds.w as f32 * (0.25 + (f.id % 4) as f32 * 0.16);
+        let zone_y = bounds.y as f32 + bounds.h as f32 * (0.3 + (f.id % 3) as f32 * 0.16);
+        ax += (zone_x - f.screen_x) * 0.35;
+        ay += (zone_y - f.screen_y) * 0.35;
+    }
+    if species.behavior == BehaviorArchetype::BottomDweller {
+        ay += ((bounds.y + bounds.h - 24) as f32 - f.screen_y) * 0.85;
     }
     if let Some((x, y, weight)) = attraction {
         let dx = x - f.screen_x;
@@ -139,7 +234,11 @@ pub fn steer(
     let (dx, dy, fleeing) = if let Some((cursor_x, cursor_y)) = cursor {
         let dx = f.screen_x - cursor_x;
         let dy = f.screen_y - cursor_y;
-        (dx, dy, dx * dx + dy * dy < radius * radius)
+        (
+            dx,
+            dy,
+            dx * dx + dy * dy < (radius * profile.cursor_radius).powi(2),
+        )
     } else {
         (0., 0., false)
     };
@@ -188,20 +287,28 @@ pub fn steer(
     }
     if fleeing {
         ax += if dx.abs() + dy.abs() < 0.1 {
-            speed * 8.
+            speed * profile.cursor_force
         } else {
-            dx * 8.
+            dx * profile.cursor_force
         };
-        ay += dy * 8.;
+        ay += dy * profile.cursor_force;
     } else if let Some((_, (target_x, target_y), _, _)) = target {
         ax += (target_x - f.screen_x) * 3.;
         ay += (target_y - f.screen_y) * 3.;
     }
-    f.vx += ax * dt;
-    f.vy += ay * dt;
+    let dash = species.behavior == BehaviorArchetype::PatrolPredator
+        && (f.visual_phase + f.id as f32 * 1.7).rem_euclid(8.) < 0.45;
+    if dash {
+        let length = f.vx.hypot(f.vy).max(1.);
+        ax += f.vx / length * speed * 5.;
+        ay += f.vy / length * speed * 5.;
+    }
+    f.vx += ax * dt * profile.turning;
+    f.vy += ay * dt * profile.turning;
     let length = f.vx.hypot(f.vy).max(0.001);
     let cap = speed
         * match f.state {
+            FishState::SwimIdle if dash => 2.3,
             FishState::SwimIdle => 1.,
             FishState::SeekFood => FORAGE_SPEED_MULTIPLIER,
             _ => 2.,
@@ -223,6 +330,7 @@ pub fn steer(
     }
     f.screen_x += f.vx * dt;
     f.screen_y += f.vy * dt;
+    update_facing(f);
 }
 pub fn contain(f: &mut Fish, r: Rect) {
     // Tank boundaries use screen-space anchors so overlapping pools stay connected.
@@ -328,9 +436,66 @@ mod tests {
             last_portal: None,
             decision_timer: 0.,
             offscreen_migration_timer: 0.,
+            facing_left: false,
+            visual_phase: 0.,
+            flare_timer: 0.,
+            bubble_timer: 0.,
             habitat_goal: HabitatGoal::Stay,
             target_food_id: None,
         }
+    }
+
+    #[test]
+    fn species_archetypes_change_motion_and_facing_holds_through_deadzone() {
+        let species: Vec<Species> =
+            serde_json::from_str(include_str!("../../assets/species.json")).unwrap();
+        let schooling = behavior_profile(BehaviorArchetype::Schooling);
+        let graceful = behavior_profile(BehaviorArchetype::GracefulCruiser);
+        let territorial = behavior_profile(BehaviorArchetype::Territorial);
+        let bottom = behavior_profile(BehaviorArchetype::BottomDweller);
+        let predator = behavior_profile(BehaviorArchetype::PatrolPredator);
+        assert!(schooling.cohesion > graceful.cohesion && schooling.turning > graceful.turning);
+        assert_eq!(territorial.cohesion, 0.);
+        assert!(graceful.preferred_weight > schooling.preferred_weight);
+        assert!(bottom.turning > predator.turning);
+        let mut fish = fish_at(0, 100., 100., 0, "/Desktop");
+        fish.vx = -13.;
+        update_facing(&mut fish);
+        assert!(fish.facing_left);
+        fish.vx = 0.;
+        update_facing(&mut fish);
+        assert!(fish.facing_left);
+        fish.vx = 13.;
+        update_facing(&mut fish);
+        assert!(!fish.facing_left);
+        let betta = species
+            .iter()
+            .find(|species| species.behavior == BehaviorArchetype::Territorial)
+            .unwrap();
+        let peer = fish_at(1, 105., 100., 0, "/Desktop");
+        steer(
+            &mut fish,
+            betta,
+            &Neighbors {
+                fish: &[peer],
+                species: &species,
+                food: &[],
+                tanks: &[0],
+                pools: &[],
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                w: 500,
+                h: 500,
+            },
+            None,
+            50.,
+            30.,
+            None,
+            0.05,
+        );
+        assert!(fish.flare_timer > 0.);
     }
 
     #[test]
@@ -458,13 +623,23 @@ mod tests {
             pellet(1, 120., 100., None, "/Desktop"),
             pellet(2, 140., 100., None, "/Desktop"),
         ];
+        let species: Vec<Species> =
+            serde_json::from_str(include_str!("../../assets/species.json")).unwrap();
         steer(
             &mut fish,
+            &species[0],
             &Neighbors {
                 fish: &pursuers,
+                species: &species,
                 food: &food,
                 tanks: &[0],
                 pools: &[pool],
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                w: 500,
+                h: 500,
             },
             Some((-1000., -1000.)),
             50.,

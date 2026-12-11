@@ -1,6 +1,33 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum BehaviorArchetype {
+    Schooling,
+    GracefulCruiser,
+    Territorial,
+    BottomDweller,
+    PatrolPredator,
+}
+
+impl Default for BehaviorArchetype {
+    fn default() -> Self {
+        Self::Schooling
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpriteRow {
+    pub offset: i8,
+    pub glyphs: String,
+    #[serde(default)]
+    pub roles: String,
+}
+
+fn default_visual_scale() -> f32 {
+    1.
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FishState {
     SwimIdle,
@@ -45,6 +72,20 @@ pub struct Species {
     pub id: usize,
     pub name: String,
     pub sprite: String,
+    #[serde(default)]
+    pub roles: String,
+    #[serde(default)]
+    pub extra_rows: Vec<SpriteRow>,
+    #[serde(default)]
+    pub flare_sprite: Option<String>,
+    #[serde(default)]
+    pub behavior: BehaviorArchetype,
+    #[serde(default = "default_visual_scale")]
+    pub visual_scale: f32,
+    #[serde(default)]
+    pub accent_color: Option<u32>,
+    #[serde(default)]
+    pub eye_color: Option<u32>,
     pub base_speed: f32,
     pub active_start_hour: u32,
     pub active_end_hour: u32,
@@ -67,6 +108,10 @@ pub struct Fish {
     pub last_portal: Option<PathBuf>,
     pub decision_timer: f32,
     pub offscreen_migration_timer: f32,
+    pub facing_left: bool,
+    pub visual_phase: f32,
+    pub flare_timer: f32,
+    pub bubble_timer: f32,
     pub habitat_goal: HabitatGoal,
     pub target_food_id: Option<u64>,
 }
@@ -80,6 +125,15 @@ pub struct Food {
     pub container_path: PathBuf,
     pub owner_window_id: Option<u64>,
     pub age: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Bubble {
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub age: f32,
+    pub owner_window_id: u64,
+    pub current_container: PathBuf,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowPool {
