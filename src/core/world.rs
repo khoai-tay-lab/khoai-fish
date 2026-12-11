@@ -143,6 +143,26 @@ fn covers(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32
 }
 
+fn container_depth(path: &Path, root: &Path, home: Option<&Path>) -> u32 {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return relative.components().count() as u32;
+    }
+    if let Some(home) = home {
+        if let Ok(relative) = path.strip_prefix(home) {
+            return 1 + relative.components().count() as u32;
+        }
+    }
+    0
+}
+
+fn container_parent(path: &Path, root: &Path, home: Option<&Path>) -> PathBuf {
+    if home == Some(path) {
+        root.to_path_buf()
+    } else {
+        path.parent().unwrap_or(root).to_path_buf()
+    }
+}
+
 pub struct World {
     pub fish: Vec<Fish>,
     pub food: Vec<Food>,
@@ -153,6 +173,7 @@ pub struct World {
     pub portals: HashMap<u64, Vec<Portal>>,
     desktop_icon_positions: HashMap<PathBuf, (i32, i32)>,
     folders: HashSet<PathBuf>,
+    virtual_home: Option<PathBuf>,
     stacking: Option<Vec<ScreenWindow>>,
     visibility: HashMap<u64, Vec<Rect>>,
 }
@@ -225,21 +246,42 @@ impl World {
             portals: HashMap::new(),
             desktop_icon_positions: HashMap::new(),
             folders: HashSet::new(),
+            virtual_home: None,
             stacking: None,
             visibility: HashMap::from([(0, vec![bounds])]),
         })
     }
+    pub fn set_virtual_home(&mut self, home: Option<PathBuf>) {
+        if self.virtual_home != home {
+            self.virtual_home = home;
+            self.rebuild_portals();
+        }
+    }
     pub fn set_containers(&mut self, mut paths: Vec<PathBuf>) {
         let root = &self.pools[0].target_path;
+        let home = self.virtual_home.as_deref();
         paths.retain(|p| {
-            p.strip_prefix(root).is_ok_and(|relative| {
+            let desktop_child = p.strip_prefix(root).is_ok_and(|relative| {
                 let depth = relative.components().count();
                 (1..=MAX_CONTAINER_DEPTH as usize).contains(&depth)
                     && relative
                         .components()
                         .all(|c| matches!(c, std::path::Component::Normal(_)))
-            })
+            });
+            let home_child = !p.starts_with(root)
+                && home.is_some_and(|home| {
+                    p.strip_prefix(home).is_ok_and(|relative| {
+                        relative.components().count() < MAX_CONTAINER_DEPTH as usize
+                            && relative
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    })
+                });
+            desktop_child || home_child
         });
+        if let Some(home) = home {
+            paths.push(home.to_path_buf());
+        }
         paths.sort();
         paths.dedup();
         self.folders = paths.iter().filter(|p| p.is_dir()).cloned().collect();
@@ -267,6 +309,7 @@ impl World {
             .into_iter()
             .filter(|(path, _)| {
                 path.parent() == Some(desktop.as_path()) && self.containers.contains(path)
+                    || self.virtual_home.as_deref() == Some(path.as_path())
             })
             .collect();
         if self.desktop_icon_positions != positions {
@@ -285,6 +328,12 @@ impl World {
                 .cloned()
                 .collect();
             children.sort();
+            if pool.window_id == 0 {
+                if let Some(home) = &self.virtual_home {
+                    children.retain(|path| path != home);
+                    children.insert(0, home.clone());
+                }
+            }
             let portals = if pool.window_id == 0 {
                 desktop_portals(pool.bounds, &children, &self.desktop_icon_positions)
             } else {
@@ -429,12 +478,19 @@ impl World {
             });
         }
     }
+    #[cfg(test)]
     fn move_to(f: &mut Fish, path: &Path, pools: &[WindowPool], root: &Path) {
+        Self::move_to_with_home(f, path, pools, root, None);
+    }
+    fn move_to_with_home(
+        f: &mut Fish,
+        path: &Path,
+        pools: &[WindowPool],
+        root: &Path,
+        home: Option<&Path>,
+    ) {
         f.current_container = path.to_path_buf();
-        f.depth = path
-            .strip_prefix(root)
-            .map(|p| p.components().count() as u32)
-            .unwrap_or(0);
+        f.depth = container_depth(path, root, home);
         if let Some(p) = pools.iter().rev().find(|p| {
             p.target_path == path && !p.is_minimized && (path != root || p.window_id == 0)
         }) {
@@ -450,9 +506,11 @@ impl World {
     }
     pub fn opened(&mut self, path: &Path) {
         let root = self.pools[0].target_path.clone();
+        let home = self.virtual_home.as_deref();
         for f in &mut self.fish {
             if f.current_container == path && path != root {
-                Self::move_to(f, path.parent().unwrap_or(&root), &self.pools, &root);
+                let parent = container_parent(path, &root, home);
+                Self::move_to_with_home(f, &parent, &self.pools, &root, home);
                 if !f.dormant {
                     if let Some(portal) = self
                         .portals
@@ -471,6 +529,7 @@ impl World {
     }
     pub fn removed(&mut self, path: &Path) {
         let root = self.pools[0].target_path.clone();
+        let home = self.virtual_home.as_deref();
         self.pools
             .retain(|p| p.window_id == 0 || !p.target_path.starts_with(path));
         for f in &mut self.fish {
@@ -479,12 +538,12 @@ impl World {
             }
             let mut parent = f.current_container.clone();
             while parent.starts_with(path) && parent != root {
-                parent = parent.parent().unwrap_or(&root).to_path_buf();
+                parent = container_parent(&parent, &root, home);
             }
-            Self::move_to(f, &parent, &self.pools, &root);
+            Self::move_to_with_home(f, &parent, &self.pools, &root, home);
             while f.dormant {
-                parent = f.current_container.parent().unwrap_or(&root).to_path_buf();
-                Self::move_to(f, &parent, &self.pools, &root);
+                parent = container_parent(&f.current_container, &root, home);
+                Self::move_to_with_home(f, &parent, &self.pools, &root, home);
             }
             f.state = FishState::Evacuate;
             f.vy = -80.;
@@ -499,6 +558,7 @@ impl World {
 
     fn step_with_rng(&mut self, dt: f32, hour: u32, cursor: (f32, f32), rng: &mut impl Rng) {
         let root = self.pools[0].target_path.clone();
+        let home = self.virtual_home.as_deref();
         let peers = self.fish.clone();
         let closed_desktop_folders: Vec<_> = self
             .portals
@@ -528,9 +588,13 @@ impl World {
             let s = self.species.iter().find(|s| s.id == f.species_id).unwrap();
             let active = circadian::is_species_active(s, hour);
             if f.dormant {
-                if active && f.depth > 0 && f.transition_cooldown == 0. {
-                    let parent = f.current_container.parent().unwrap_or(&root).to_path_buf();
-                    Self::move_to(f, &parent, &self.pools, &root);
+                if active
+                    && f.depth > 0
+                    && f.transition_cooldown == 0.
+                    && home != Some(f.current_container.as_path())
+                {
+                    let parent = container_parent(&f.current_container, &root, home);
+                    Self::move_to_with_home(f, &parent, &self.pools, &root, home);
                 }
                 continue;
             }
@@ -579,7 +643,7 @@ impl World {
                 attraction,
                 dt,
             );
-            transfer_owner(f, &self.pools, &root);
+            transfer_owner_with_home(f, &self.pools, &root, home);
             let tank = self
                 .pools
                 .iter()
@@ -613,24 +677,24 @@ impl World {
                     if f.depth < MAX_CONTAINER_DEPTH
                         && rng.gen::<f32>()
                             < dive_probability_for_dt(
-                                self.config.base_dive_probability,
+                                if home == Some(portal.target.as_path()) {
+                                    self.config.base_dive_probability.max(0.85)
+                                } else {
+                                    self.config.base_dive_probability
+                                },
                                 f.depth,
                                 active,
                                 dt,
                             )
                     {
-                        Self::move_to(f, &portal.target, &self.pools, &root);
+                        Self::move_to_with_home(f, &portal.target, &self.pools, &root, home);
                         continue;
                     }
                 }
                 if f.owner_window_id != 0 && physics::at_exit(f, tank.bounds) {
                     let child = f.current_container.clone();
-                    let parent = if child == root {
-                        root.clone()
-                    } else {
-                        child.parent().unwrap_or(&root).to_path_buf()
-                    };
-                    Self::move_to(f, &parent, &self.pools, &root);
+                    let parent = container_parent(&child, &root, home);
+                    Self::move_to_with_home(f, &parent, &self.pools, &root, home);
                     if !f.dormant {
                         if let Some(portal) = self
                             .portals
@@ -664,7 +728,12 @@ impl World {
     }
 }
 
+#[cfg(test)]
 pub fn transfer_owner(f: &mut Fish, pools: &[WindowPool], root: &Path) {
+    transfer_owner_with_home(f, pools, root, None);
+}
+
+fn transfer_owner_with_home(f: &mut Fish, pools: &[WindowPool], root: &Path, home: Option<&Path>) {
     // Desktop is a separate tank, never a bridge between disjoint windows.
     if f.owner_window_id == 0 {
         return;
@@ -691,11 +760,7 @@ pub fn transfer_owner(f: &mut Fish, pools: &[WindowPool], root: &Path) {
         }
         f.owner_window_id = next.window_id;
         f.current_container = next.target_path.clone();
-        f.depth = next
-            .target_path
-            .strip_prefix(root)
-            .map(|p| p.components().count() as u32)
-            .unwrap_or(0);
+        f.depth = container_depth(&next.target_path, root, home);
     }
 }
 #[cfg(test)]
@@ -808,6 +873,74 @@ mod tests {
     }
 
     #[test]
+    fn virtual_home_portal_wakes_dives_and_exits_to_desktop() {
+        use rand::rngs::mock::StepRng;
+        let mut w = quiet_world();
+        let home = PathBuf::from("/home/test");
+        let child = home.join("Projects");
+        w.set_virtual_home(Some(home.clone()));
+        w.set_containers(vec![child.clone()]);
+        assert_eq!(w.portals[&0][0].target, home);
+        assert_eq!(w.portals[&0][0].bounds.center(), (48., 48.));
+        w.set_desktop_icon_positions(HashMap::from([(home.clone(), (400, 300))]));
+        assert_eq!(w.portals[&0][0].bounds.center(), (400., 300.));
+        for fish in &mut w.fish[1..] {
+            fish.dormant = true;
+        }
+        w.config.base_dive_probability = 1.;
+        let fish = &mut w.fish[0];
+        (fish.screen_x, fish.screen_y) = (400., 300.);
+        fish.vx = 0.;
+        fish.vy = 0.;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].current_container, home);
+        assert_eq!(w.fish[0].depth, 1);
+        assert!(w.fish[0].dormant);
+        w.fish[0].transition_cooldown = 0.;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].current_container, home);
+        let pool = WindowPool {
+            window_id: 42,
+            target_path: home.clone(),
+            bounds: Rect {
+                x: 100,
+                y: 100,
+                w: 500,
+                h: 400,
+            },
+            is_minimized: false,
+        };
+        w.sync_pools(vec![pool.clone()], w.pools[0].bounds);
+        assert_eq!(w.fish[0].owner_window_id, 42);
+        assert!(!w.fish[0].dormant);
+        assert_eq!(w.portals[&42][0].target, child);
+        let center = w.portals[&42][0].bounds.center();
+        let fish = &mut w.fish[0];
+        (fish.screen_x, fish.screen_y) = center;
+        fish.transition_cooldown = 0.;
+        fish.vx = 0.;
+        fish.vy = 0.;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].current_container, child);
+        assert_eq!(w.fish[0].depth, 2);
+        World::move_to_with_home(
+            &mut w.fish[0],
+            &home,
+            &w.pools,
+            Path::new("/Desktop"),
+            Some(&home),
+        );
+        let fish = &mut w.fish[0];
+        (fish.screen_x, fish.screen_y) = (pool.bounds.x as f32 + 2., pool.bounds.center().1);
+        fish.transition_cooldown = 0.;
+        fish.vx = 0.;
+        fish.vy = 0.;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].current_container, Path::new("/Desktop"));
+        assert_eq!(w.fish[0].depth, 0);
+    }
+
+    #[test]
     fn a_real_closed_folder_attracts_a_nearby_desktop_fish() {
         let root =
             std::env::temp_dir().join(format!("khoai-fish-attraction-{}", std::process::id()));
@@ -848,6 +981,22 @@ mod tests {
         );
         assert!(w.fish[0].vx > 0.);
         assert_eq!(w.fish[0].current_container, root);
+        let mut entered = false;
+        for _ in 0..40 {
+            w.step_with_rng(
+                0.1,
+                12,
+                (-1000., -1000.),
+                &mut rand::rngs::mock::StepRng::new(0, 0),
+            );
+            entered |= w.portals[&0][0]
+                .bounds
+                .contains(w.fish[0].screen_x, w.fish[0].screen_y);
+        }
+        assert!(
+            entered,
+            "attraction must carry a fish through the icon hitbox"
+        );
         std::fs::remove_dir_all(w.pools[0].target_path.clone()).unwrap();
     }
 

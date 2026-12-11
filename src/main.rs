@@ -11,7 +11,10 @@ fn run() -> platform::Result<()> {
             world::World,
         },
         platform::{
-            linux::{resolve_desktop_path, scan_desktop, DesktopWatcher, IconPoller, LinuxOverlay},
+            linux::{
+                ding_home_enabled, resolve_desktop_path, scan_desktop, scan_home_directories,
+                DesktopWatcher, IconPoller, LinuxOverlay,
+            },
             FileEvent, FileWatcher, OverlayRenderer, WindowTracker,
         },
     };
@@ -61,9 +64,26 @@ fn run() -> platform::Result<()> {
     let mut overlay = LinuxOverlay::new()?;
     overlay.set_debug_windows(debug_windows);
     let mut world = World::new(config, species, desktop.clone(), overlay.bounds())?;
-    let mut watcher = DesktopWatcher::new(&desktop)?;
+    let home = if ding_home_enabled() {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(|path| path.canonicalize().ok())
+            .filter(|path| path.is_dir() && path != &desktop)
+    } else {
+        None
+    };
+    overlay.set_virtual_home(home.clone());
+    world.set_virtual_home(home.clone());
+    let mut watcher = DesktopWatcher::new_with_home(&desktop, home.as_deref())?;
     let mut icon_poller = IconPoller::new();
-    world.set_containers(scan_desktop(&desktop)?);
+    let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
+        let mut paths = scan_desktop(&desktop)?;
+        if let Some(home) = &home {
+            paths.extend(scan_home_directories(home, &desktop)?);
+        }
+        Ok(paths)
+    };
+    world.set_containers(scan_containers()?);
     let frame = Duration::from_secs_f64(1. / world.config.fps as f64);
     let mut previous = Instant::now();
     let mut active = None;
@@ -88,12 +108,12 @@ fn run() -> platform::Result<()> {
             }
         }
         if dirty && last_scan.elapsed() >= Duration::from_secs(1) {
-            world.set_containers(scan_desktop(&desktop)?);
+            world.set_containers(scan_containers()?);
             overlay.invalidate_inventory();
             dirty = false;
             last_scan = start;
         }
-        if let Some(positions) = icon_poller.poll(&desktop, &world.containers) {
+        if let Some(positions) = icon_poller.poll(&desktop, &world.containers, home.as_deref()) {
             world.set_desktop_icon_positions(positions);
         }
         {

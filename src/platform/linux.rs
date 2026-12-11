@@ -138,6 +138,20 @@ fn is_file_manager(class: &[u8]) -> bool {
     )
 }
 
+fn home_from_title(title: &str, home: &Path) -> bool {
+    let name = title
+        .trim()
+        .split_once(" - ")
+        .or_else(|| title.trim().split_once(" \u{2014} "))
+        .map(|(name, _)| name)
+        .unwrap_or(title.trim());
+    name.eq_ignore_ascii_case("Home")
+        || home
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|user| name.eq_ignore_ascii_case(user))
+}
+
 fn folder_from_title(title: &str, desktop: &Path, directories: &[PathBuf]) -> Option<PathBuf> {
     let title = title.trim();
     let matches = |name: &str| {
@@ -208,6 +222,7 @@ pub struct LinuxOverlay {
     known_paths: Vec<PathBuf>,
     directories: Vec<PathBuf>,
     files: Vec<PathBuf>,
+    virtual_home: Option<PathBuf>,
     red_mask: u32,
     green_mask: u32,
     blue_mask: u32,
@@ -451,6 +466,7 @@ impl LinuxOverlay {
             known_paths: Vec::new(),
             directories: Vec::new(),
             files: Vec::new(),
+            virtual_home: None,
             red_mask,
             green_mask,
             blue_mask,
@@ -539,6 +555,11 @@ impl LinuxOverlay {
         self.known_paths.clear();
         self.directories.clear();
         self.files.clear();
+    }
+
+    pub fn set_virtual_home(&mut self, home: Option<PathBuf>) {
+        self.virtual_home = home;
+        self.invalidate_inventory();
     }
 
     pub fn active_path(&self) -> Result<Option<PathBuf>> {
@@ -1057,8 +1078,14 @@ impl LinuxOverlay {
                 .reply()?
                 .value;
         }
-        let Some(path) =
-            folder_from_title(&String::from_utf8_lossy(&title), desktop, &self.directories)
+        let title = String::from_utf8_lossy(&title);
+        let home = self.virtual_home.as_deref().filter(|home| {
+            class_matches(&class, &["nautilus", "org.gnome.nautilus"])
+                && home_from_title(&title, home)
+        });
+        let Some(path) = home
+            .map(Path::to_path_buf)
+            .or_else(|| folder_from_title(&title, desktop, &self.directories))
         else {
             return Ok(Some((visible, None)));
         };
@@ -1080,11 +1107,7 @@ impl LinuxOverlay {
 impl WindowTracker for LinuxOverlay {
     fn windows(&mut self, desktop: &Path, paths: &[PathBuf]) -> Result<Vec<WindowPool>> {
         if self.known_paths != paths {
-            self.directories = paths
-                .iter()
-                .filter(|p| p.starts_with(desktop) && p.is_dir())
-                .cloned()
-                .collect();
+            self.directories = paths.iter().filter(|p| p.is_dir()).cloned().collect();
             self.files = paths.iter().filter(|p| p.is_file()).cloned().collect();
             self.known_paths = paths.to_vec();
         }
@@ -1221,6 +1244,79 @@ pub fn scan_desktop(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(nodes)
 }
 
+pub fn scan_home_directories(home: &Path, desktop: &Path) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![(home.to_path_buf(), 1)];
+    let mut directories = Vec::new();
+    while let Some((directory, depth)) = pending.pop() {
+        if depth >= MAX_CONTAINER_DEPTH {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(e)
+                if directory != home
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path == desktop
+                || entry.file_name().to_string_lossy().starts_with('.')
+                || !entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            if directories.len() >= 10000 {
+                return Err("Home exceeds the 10000 tracked directory limit".into());
+            }
+            pending.push((path.clone(), depth + 1));
+            directories.push(path);
+        }
+    }
+    directories.sort();
+    Ok(directories)
+}
+
+fn ding_is_enabled(list: &str) -> bool {
+    list.split(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.' && c != '-')
+        .any(|item| item.eq_ignore_ascii_case("ding@rastersoft.com"))
+}
+
+pub fn ding_home_enabled() -> bool {
+    let Ok(home_setting) = Command::new("gsettings")
+        .args(["get", "org.gnome.shell.extensions.ding", "show-home"])
+        .output()
+    else {
+        return false;
+    };
+    if !home_setting.status.success()
+        || String::from_utf8_lossy(&home_setting.stdout).trim() != "true"
+    {
+        return false;
+    }
+    if let Ok(enabled) = Command::new("gnome-extensions")
+        .args(["list", "--enabled"])
+        .output()
+    {
+        if enabled.status.success() {
+            return ding_is_enabled(&String::from_utf8_lossy(&enabled.stdout));
+        }
+    }
+    Command::new("gsettings")
+        .args(["get", "org.gnome.shell", "enabled-extensions"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| ding_is_enabled(&String::from_utf8_lossy(&output.stdout)))
+}
+
 pub fn resolve_desktop_path(configured: &str) -> Result<PathBuf> {
     if configured == "~/Desktop" {
         if let Ok(output) = Command::new("xdg-user-dir").arg("DESKTOP").output() {
@@ -1313,6 +1409,7 @@ impl IconPoller {
         &mut self,
         desktop: &Path,
         nodes: &[PathBuf],
+        home: Option<&Path>,
     ) -> Option<HashMap<PathBuf, (i32, i32)>> {
         let ready = self
             .pending
@@ -1326,11 +1423,14 @@ impl IconPoller {
                 .last_poll
                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
         {
-            let paths: Vec<_> = nodes
+            let mut paths: Vec<_> = nodes
                 .iter()
                 .filter(|path| path.parent() == Some(desktop))
                 .cloned()
                 .collect();
+            if let Some(home) = home {
+                paths.push(home.to_path_buf());
+            }
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
                 let _ = sender.send(query_gio_icon_positions(&paths));
@@ -1348,9 +1448,16 @@ pub struct DesktopWatcher {
     opens: inotify::Inotify,
     directories: HashMap<inotify::WatchDescriptor, PathBuf>,
     root: PathBuf,
+    home: Option<PathBuf>,
+    desktop: PathBuf,
 }
 impl DesktopWatcher {
+    #[cfg(test)]
     pub fn new(path: &Path) -> Result<Self> {
+        Self::new_with_home(path, None)
+    }
+
+    pub fn new_with_home(path: &Path, home: Option<&Path>) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let watcher = notify::recommended_watcher(move |event| {
             let _ = tx.send(event);
@@ -1361,6 +1468,8 @@ impl DesktopWatcher {
             opens: inotify::Inotify::init()?,
             directories: HashMap::new(),
             root: path.to_path_buf(),
+            home: home.map(Path::to_path_buf),
+            desktop: path.to_path_buf(),
         };
         result.refresh_watches()?;
         Ok(result)
@@ -1375,6 +1484,18 @@ impl DesktopWatcher {
                     relative.components().count() < MAX_CONTAINER_DEPTH as usize
                 })
         }));
+        if let Some(home) = &self.home {
+            desired.insert(home.clone());
+            desired.extend(
+                scan_home_directories(home, &self.desktop)?
+                    .into_iter()
+                    .filter(|path| {
+                        path.strip_prefix(home).is_ok_and(|relative| {
+                            relative.components().count() < (MAX_CONTAINER_DEPTH - 1) as usize
+                        })
+                    }),
+            );
+        }
         let obsolete: Vec<_> = self
             .directories
             .iter()
@@ -1483,6 +1604,39 @@ mod tests {
         assert_eq!(positions.get(&paths[1]), Some(&(60, 150)));
         assert_eq!(parse_icon_coordinate("invalid"), None);
         assert_eq!(parse_icon_coordinate("\"-20, 300\""), Some((-20, 300)));
+    }
+
+    #[test]
+    fn virtual_home_metadata_and_ding_settings_are_recognized() {
+        let home = PathBuf::from("/home/test");
+        let output = "uri: file:///home/test\nlocal path: /home/test\nattributes:\n  metadata::desktop-icon-position: 600,240\n";
+        assert_eq!(
+            parse_gio_icon_positions(output, std::slice::from_ref(&home)).get(&home),
+            Some(&(600, 240))
+        );
+        assert!(home_from_title("Home - Files", &home));
+        assert!(home_from_title("test", &home));
+        assert!(!home_from_title("Projects - Files", &home));
+        assert!(ding_is_enabled(
+            "['ding@rastersoft.com', 'ubuntu-dock@ubuntu.com']"
+        ));
+        assert!(!ding_is_enabled("['ubuntu-dock@ubuntu.com']"));
+    }
+
+    #[test]
+    fn home_scan_only_tracks_visible_directories_through_depth_four() {
+        let home = std::env::temp_dir().join(format!("khoai-fish-home-{}", std::process::id()));
+        let desktop = home.join("Desktop");
+        std::fs::create_dir_all(desktop.join("Folder")).unwrap();
+        std::fs::create_dir_all(home.join("Projects/a/b/c")).unwrap();
+        std::fs::create_dir_all(home.join(".cache/hidden")).unwrap();
+        std::fs::write(home.join("notes.txt"), b"notes").unwrap();
+        let directories = scan_home_directories(&home, &desktop).unwrap();
+        assert!(directories.contains(&home.join("Projects/a/b")));
+        assert!(!directories.contains(&home.join("Projects/a/b/c")));
+        assert!(!directories.contains(&desktop));
+        assert!(!directories.contains(&home.join(".cache")));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

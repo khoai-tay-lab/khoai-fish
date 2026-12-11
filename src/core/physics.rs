@@ -132,6 +132,18 @@ pub fn steer(
     let desired = length.clamp(speed * 0.4, cap);
     f.vx = f.vx / length * desired;
     f.vy = f.vy / length * desired;
+    if !fleeing && target.is_none() {
+        if let Some((x, y)) = attraction {
+            let dx = x - f.screen_x;
+            let dy = y - f.screen_y;
+            let distance = dx.hypot(dy);
+            if distance > 1. {
+                let blend = 1. - (-5. * dt).exp();
+                f.vx += (dx / distance * speed - f.vx) * blend;
+                f.vy += (dy / distance * speed - f.vy) * blend;
+            }
+        }
+    }
     f.screen_x += f.vx * dt;
     f.screen_y += f.vy * dt;
 }
