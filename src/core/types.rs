@@ -37,10 +37,7 @@ impl Rect {
 pub struct Species {
     pub id: usize,
     pub name: String,
-    pub sprite_right: String,
-    pub sprite_left: String,
-    pub sprite_up: String,
-    pub sprite_down: String,
+    pub sprite: String,
     pub base_speed: f32,
     pub active_start_hour: u32,
     pub active_end_hour: u32,

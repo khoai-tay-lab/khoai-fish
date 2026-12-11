@@ -27,7 +27,8 @@ Defaults are embedded in the executable; to use edited assets explicitly:
 ```
 
 The default is 75 fish at 30 FPS. Configuration accepts 50-100 fish and 1-120 FPS.
-Species IDs must be unique; sprites must be printable ASCII, 1-10 characters.
+Species IDs must be unique. Each species has one right-facing `sprite` of 1-10
+printable ASCII characters; the renderer rotates its characters with velocity.
 Add species records to expand the aquarium (including 50 species). Speeds are
 scaled by 25 to screen pixels per second. Stop with Ctrl-C or SIGTERM.
 
@@ -46,7 +47,7 @@ own excluded ID is logged in the snapshot header. Titles are included only when
 this flag is enabled. The log is useful when reproducing issues on another WM.
 
 Known EWMH clients are resolved directly through their parent chain even if the
-WM frame has its own WM_CLASS. Glyph drawing uses per-sprite geometric clip
+WM frame has its own WM_CLASS. Glyph drawing uses per-character geometric clip
 rectangles on a dedicated drawing GC; clearing and copying use a separate GC
 with GXcopy and all planes enabled. Occlusion does not depend on the final
 defensive zero-alpha pass.

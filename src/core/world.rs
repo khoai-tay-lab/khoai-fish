@@ -197,14 +197,9 @@ impl World {
                 || s.active_start_hour > 23
                 || s.active_end_hour > 23
                 || s.color > 0xffffff
-                || [
-                    &s.sprite_right,
-                    &s.sprite_left,
-                    &s.sprite_up,
-                    &s.sprite_down,
-                ]
-                .iter()
-                .any(|s| s.is_empty() || s.len() > 10 || !s.bytes().all(|b| (32..127).contains(&b)))
+                || s.sprite.is_empty()
+                || s.sprite.len() > 10
+                || !s.sprite.bytes().all(|b| (32..127).contains(&b))
             {
                 return Err("Invalid species definition".into());
             }

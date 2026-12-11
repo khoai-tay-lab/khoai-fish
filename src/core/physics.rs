@@ -1,17 +1,4 @@
 use super::types::*;
-pub fn sprite<'a>(f: &Fish, s: &'a Species) -> &'a str {
-    if f.vy.abs() > f.vx.abs() * 1.3 {
-        if f.vy < 0. {
-            &s.sprite_up
-        } else {
-            &s.sprite_down
-        }
-    } else if f.vx < 0. {
-        &s.sprite_left
-    } else {
-        &s.sprite_right
-    }
-}
 pub struct Neighbors<'a> {
     pub fish: &'a [Fish],
     pub food: &'a [Food],

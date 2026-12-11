@@ -1,8 +1,6 @@
 use super::*;
-use crate::core::{
-    physics,
-    world::{intersection, ScreenWindow, MAX_CONTAINER_DEPTH},
-};
+use crate::core::types::{Fish, Species};
+use crate::core::world::{intersection, ScreenWindow, MAX_CONTAINER_DEPTH};
 use notify::{
     event::{AccessKind, AccessMode},
     EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -38,6 +36,91 @@ struct TextBounds {
     right: i32,
     ascent: i32,
     descent: i32,
+}
+
+fn unit_heading(vx: f32, vy: f32) -> (f32, f32) {
+    let speed = vx.hypot(vy);
+    if !speed.is_finite() || speed < 0.001 {
+        (1., 0.)
+    } else {
+        (vx / speed, vy / speed)
+    }
+}
+
+fn rotated_offset(index: usize, len: usize, advance: f32, heading: (f32, f32)) -> (f32, f32) {
+    let re = (index as f32 - (len as f32 - 1.) * 0.5) * advance;
+    let im = 0.;
+    (
+        re * heading.0 - im * heading.1,
+        re * heading.1 + im * heading.0,
+    )
+}
+
+fn oriented_glyph(glyph: u8, heading: (f32, f32)) -> u8 {
+    let (x, y) = heading;
+    let vertical = y.abs() > x.abs();
+    let diagonal = y.abs() > x.abs() * 0.5 && x.abs() > y.abs() * 0.5;
+    let slope = if x * y >= 0. { b'\\' } else { b'/' };
+    if vertical {
+        match glyph {
+            b'>' => {
+                if y > 0. {
+                    b'v'
+                } else {
+                    b'^'
+                }
+            }
+            b'<' => {
+                if y > 0. {
+                    b'^'
+                } else {
+                    b'v'
+                }
+            }
+            b'(' | b')' | b'[' | b']' => b'|',
+            b'-' | b'=' | b'/' | b'\\' => {
+                if diagonal {
+                    slope
+                } else {
+                    b'|'
+                }
+            }
+            _ => glyph,
+        }
+    } else if diagonal {
+        match glyph {
+            b'>' => {
+                if x < 0. {
+                    b'<'
+                } else {
+                    b'>'
+                }
+            }
+            b'<' => {
+                if x < 0. {
+                    b'>'
+                } else {
+                    b'<'
+                }
+            }
+            b'(' | b')' | b'[' | b']' | b'-' | b'=' | b'/' | b'\\' => slope,
+            _ => glyph,
+        }
+    } else if x < 0. {
+        match glyph {
+            b'>' => b'<',
+            b'<' => b'>',
+            b'(' => b')',
+            b')' => b'(',
+            b'[' => b']',
+            b']' => b'[',
+            b'/' => b'\\',
+            b'\\' => b'/',
+            _ => glyph,
+        }
+    } else {
+        glyph
+    }
 }
 
 // Clip before converting to X11's signed coordinates and unsigned extents.
@@ -211,7 +294,10 @@ pub struct LinuxOverlay {
     fallback: Option<ShapeFallback>,
     back_pixmap: u32,
     font: u32,
-    text_bounds: HashMap<String, TextBounds>,
+    glyph_bounds: [Option<TextBounds>; 128],
+    char_advance_px: f32,
+    clip_scratch: Vec<Rectangle>,
+    input_rectangles: Vec<Rectangle>,
     bounds: Rect,
     client_atom: u32,
     client_list_atom: u32,
@@ -329,6 +415,13 @@ impl LinuxOverlay {
         conn.create_colormap(ColormapAlloc::NONE, colormap, root, visual.visual_id)?
             .check()?;
         conn.open_font(font, b"fixed")?.check()?;
+        let char_advance_px = conn
+            .query_font(font)?
+            .reply()?
+            .max_bounds
+            .character_width
+            .unsigned_abs()
+            .max(1) as f32;
         conn.create_window(
             depth,
             window,
@@ -455,7 +548,10 @@ impl LinuxOverlay {
             fallback,
             back_pixmap,
             font,
-            text_bounds: HashMap::new(),
+            glyph_bounds: [None; 128],
+            char_advance_px,
+            clip_scratch: Vec::new(),
+            input_rectangles: Vec::new(),
             bounds,
             client_atom,
             client_list_atom,
@@ -487,52 +583,59 @@ impl LinuxOverlay {
             | channel((rgb >> 8) & 255, self.green_mask)
             | channel(rgb & 255, self.blue_mask)
     }
-    fn draw(
+    fn draw_glyph(
         &mut self,
         x: f32,
         y: f32,
-        text: &str,
+        glyph: u8,
         color: u32,
         regions: &[Rect],
-    ) -> Result<Vec<Rectangle>> {
+        input: &mut Vec<Rectangle>,
+    ) -> Result<()> {
         let Some((x, y)) = drawing_position(self.bounds, x, y) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        let metrics = if let Some(metrics) = self.text_bounds.get(text) {
-            *metrics
+        let metrics = if let Some(metrics) = self.glyph_bounds[glyph as usize] {
+            metrics
         } else {
-            let chars: Vec<_> = text
-                .bytes()
-                .map(|byte2| Char2b { byte1: 0, byte2 })
-                .collect();
-            let extents = self.conn.query_text_extents(self.font, &chars)?.reply()?;
+            let extents = self
+                .conn
+                .query_text_extents(
+                    self.font,
+                    &[Char2b {
+                        byte1: 0,
+                        byte2: glyph,
+                    }],
+                )?
+                .reply()?;
             let metrics = TextBounds {
                 left: extents.overall_left,
                 right: extents.overall_right,
                 ascent: i32::from(extents.overall_ascent),
                 descent: i32::from(extents.overall_descent),
             };
-            self.text_bounds.insert(text.to_owned(), metrics);
+            self.glyph_bounds[glyph as usize] = Some(metrics);
             metrics
         };
-        let glyph = Rect {
+        let glyph_rect = Rect {
             x: i32::from(x) + metrics.left,
             y: i32::from(y) - metrics.ascent,
             w: metrics.right - metrics.left,
             h: metrics.ascent + metrics.descent,
         };
-        let clips: Vec<_> = regions
-            .iter()
-            .filter_map(|&r| intersection(r, glyph))
-            .filter_map(|r| {
+        self.clip_scratch.clear();
+        for region in regions {
+            if let Some(clip) = intersection(*region, glyph_rect).and_then(|r| {
                 input_rectangle(self.bounds, r.x.into(), r.y.into(), r.w.into(), r.h.into())
-            })
-            .collect();
-        if clips.is_empty() {
-            return Ok(clips);
+            }) {
+                self.clip_scratch.push(clip);
+            }
+        }
+        if self.clip_scratch.is_empty() {
+            return Ok(());
         }
         self.conn
-            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &clips)?;
+            .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &self.clip_scratch)?;
         self.conn.change_gc(
             self.gc,
             &ChangeGCAux::new()
@@ -540,16 +643,44 @@ impl LinuxOverlay {
                 .plane_mask(u32::MAX)
                 .foreground(self.pixel(color)),
         )?;
-        let mut item = vec![text.len() as u8, 0];
-        item.extend_from_slice(text.as_bytes());
+        let item = [1, 0, glyph];
         if let Some(mask) = &self.fallback {
-            self.conn
-                .set_clip_rectangles(ClipOrdering::UNSORTED, mask.gc, 0, 0, &clips)?;
+            self.conn.set_clip_rectangles(
+                ClipOrdering::UNSORTED,
+                mask.gc,
+                0,
+                0,
+                &self.clip_scratch,
+            )?;
             self.conn.poly_text8(mask.pixmap, mask.gc, x, y, &item)?;
         }
         self.conn
             .poly_text8(self.back_pixmap, self.gc, x, y, &item)?;
-        Ok(clips)
+        input.extend_from_slice(&self.clip_scratch);
+        Ok(())
+    }
+
+    fn draw_fish(
+        &mut self,
+        fish: &Fish,
+        species: &Species,
+        regions: &[Rect],
+        input: &mut Vec<Rectangle>,
+    ) -> Result<()> {
+        let heading = unit_heading(fish.vx, fish.vy);
+        let sprite = species.sprite.as_bytes();
+        for (index, &glyph) in sprite.iter().enumerate() {
+            let (x, y) = rotated_offset(index, sprite.len(), self.char_advance_px, heading);
+            self.draw_glyph(
+                fish.screen_x + x,
+                fish.screen_y + y,
+                oriented_glyph(glyph, heading),
+                species.color,
+                regions,
+                input,
+            )?;
+        }
+        Ok(())
     }
     pub fn invalidate_inventory(&mut self) {
         self.known_paths.clear();
@@ -669,25 +800,21 @@ impl OverlayRenderer for LinuxOverlay {
             self.conn
                 .change_gc(mask.gc, &ChangeGCAux::new().foreground(1))?;
         }
-        let mut input = Vec::with_capacity(world.fish.len() + world.food.len() + world.pools.len());
+        let mut input = std::mem::take(&mut self.input_rectangles);
+        input.clear();
         for f in world.fish.iter().filter(|f| !f.dormant) {
             let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
-            input.extend(self.draw(
-                f.screen_x,
-                f.screen_y,
-                physics::sprite(f, s),
-                s.color,
-                world.fish_visible_regions(f),
-            )?);
+            self.draw_fish(f, s, world.fish_visible_regions(f), &mut input)?;
         }
         for (i, p) in world.food.iter().enumerate() {
-            input.extend(self.draw(
+            self.draw_glyph(
                 p.x,
                 p.y,
-                [".", "o", "*"][i % 3],
+                b".o*"[i % 3],
                 0xffffff,
                 world.visible_regions(p.owner_window_id),
-            )?);
+                &mut input,
+            )?;
         }
         for pool in world
             .pools
@@ -761,6 +888,7 @@ impl OverlayRenderer for LinuxOverlay {
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         )?;
         self.conn.flush()?;
+        self.input_rectangles = input;
         Ok(())
     }
 }
@@ -1586,6 +1714,24 @@ impl FileWatcher for DesktopWatcher {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sprite_heading_rotates_character_centers_and_faces_forward() {
+        assert_eq!(unit_heading(0., 0.), (1., 0.));
+        assert_eq!(unit_heading(3., 4.), (0.6, 0.8));
+        assert_eq!(rotated_offset(0, 3, 6., (1., 0.)), (-6., 0.));
+        assert_eq!(rotated_offset(2, 3, 6., (-1., 0.)), (-6., 0.));
+        assert_eq!(rotated_offset(2, 3, 6., (0., 1.)), (0., 6.));
+        assert_eq!(rotated_offset(1, 3, 6., (0., -1.)), (0., 0.));
+        assert_eq!(oriented_glyph(b'>', (-1., 0.)), b'<');
+        assert_eq!(oriented_glyph(b')', (-1., 0.)), b'(');
+        assert_eq!(oriented_glyph(b'[', (-1., 0.)), b']');
+        assert_eq!(oriented_glyph(b'>', (0., 1.)), b'v');
+        assert_eq!(oriented_glyph(b'<', (0., -1.)), b'v');
+        assert_eq!(oriented_glyph(b'=', (0., 1.)), b'|');
+        assert_eq!(oriented_glyph(b')', (0.7, 0.7)), b'\\');
+        assert_eq!(oriented_glyph(b'-', (-0.7, 0.7)), b'/');
+    }
+
     // Protocol tests inspect controlled synthetic X11 windows, not desktop coverage.
     fn test_overlay() -> LinuxOverlay {
         let (conn, index) = x11rb::connect(None).unwrap();
@@ -2196,14 +2342,9 @@ mod tests {
             .unwrap();
         let fish = &world.fish[0];
         let species = &world.species[0];
+        let mut input = Vec::new();
         overlay
-            .draw(
-                fish.screen_x,
-                fish.screen_y,
-                physics::sprite(fish, species),
-                species.color,
-                world.fish_visible_regions(fish),
-            )
+            .draw_fish(fish, species, world.fish_visible_regions(fish), &mut input)
             .unwrap();
         // No final erase pass has run: zero occluded pixels proves the drawing GC clips them.
         let clipped = pixels(&overlay);
