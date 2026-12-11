@@ -223,6 +223,8 @@ impl World {
                     dormant: false,
                     transition_cooldown: 0.,
                     last_portal: None,
+                    decision_timer: rng.gen_range(0.0..circadian::HABITAT_DECISION_INTERVAL),
+                    habitat_goal: HabitatGoal::Stay,
                 }
             })
             .collect();
@@ -499,6 +501,21 @@ impl World {
         f.transition_cooldown = 2.;
         f.last_portal = None;
     }
+    fn emerge_at_parent_portal(f: &mut Fish, child: &Path, portals: &HashMap<u64, Vec<Portal>>) {
+        if f.dormant {
+            return;
+        }
+        if let Some(portal) = portals
+            .get(&f.owner_window_id)
+            .and_then(|portals| portals.iter().find(|portal| portal.target == child))
+        {
+            (f.screen_x, f.screen_y) = portal.bounds.center();
+            f.last_portal = Some(child.to_path_buf());
+            f.state = FishState::Evacuate;
+            f.vx = if f.id & 1 == 0 { -45. } else { 45. };
+            f.vy = -35.;
+        }
+    }
     pub fn opened(&mut self, path: &Path) {
         let root = self.pools[0].target_path.clone();
         let home = self.virtual_home.as_deref();
@@ -555,19 +572,12 @@ impl World {
         let root = self.pools[0].target_path.clone();
         let home = self.virtual_home.as_deref();
         let peers = self.fish.clone();
-        let closed_desktop_folders: Vec<_> = self
+        let desktop_shelters: Vec<_> = self
             .portals
             .get(&0)
             .into_iter()
             .flatten()
-            .filter(|portal| {
-                self.folders.contains(&portal.target)
-                    && !self.pools.iter().any(|pool| {
-                        pool.window_id != 0
-                            && !pool.is_minimized
-                            && pool.target_path == portal.target
-                    })
-            })
+            .filter(|portal| self.folders.contains(&portal.target))
             .map(|portal| portal.bounds.center())
             .filter(|&(x, y)| {
                 self.visibility
@@ -582,14 +592,26 @@ impl World {
             }
             let s = self.species.iter().find(|s| s.id == f.species_id).unwrap();
             let active = circadian::is_species_active(s, hour);
+            f.decision_timer += dt.max(0.);
+            if f.decision_timer >= circadian::HABITAT_DECISION_INTERVAL {
+                f.decision_timer = 0.;
+                f.habitat_goal = circadian::choose_habitat_goal(active, f.depth, rng.gen());
+                if f.depth >= MAX_CONTAINER_DEPTH && f.habitat_goal == HabitatGoal::DiveToChild {
+                    f.habitat_goal = HabitatGoal::Stay;
+                }
+            }
             if f.dormant {
-                if active
+                if f.habitat_goal == HabitatGoal::AscendToDesktop
                     && f.depth > 0
                     && f.transition_cooldown == 0.
-                    && home != Some(f.current_container.as_path())
                 {
+                    let child = f.current_container.clone();
                     let parent = container_parent(&f.current_container, &root, home);
                     Self::move_to_with_home(f, &parent, &self.pools, &root, home);
+                    Self::emerge_at_parent_portal(f, &child, &self.portals);
+                    if f.depth == 0 {
+                        f.habitat_goal = HabitatGoal::Stay;
+                    }
                 }
                 continue;
             }
@@ -598,32 +620,49 @@ impl World {
                 .iter()
                 .find(|p| p.window_id == f.owner_window_id)
                 .unwrap_or(&self.pools[0]);
-            if active
+            if f.habitat_goal == HabitatGoal::AscendToDesktop
                 && f.owner_window_id != 0
                 && f.transition_cooldown == 0.
                 && f.state != FishState::Evacuate
             {
-                let (x, y) = physics::exit_target(f, tank.bounds);
-                let length = (x - f.screen_x).hypot(y - f.screen_y).max(1.);
-                f.vx += (x - f.screen_x) / length * 40. * dt;
-                f.vy += (y - f.screen_y) / length * 40. * dt;
+                physics::steer_to_exit(f, tank.bounds, dt);
             }
-            let attraction = if f.owner_window_id == 0 {
-                closed_desktop_folders
-                    .iter()
-                    .copied()
-                    .map(|center| {
-                        (
-                            center,
-                            (center.0 - f.screen_x).powi(2) + (center.1 - f.screen_y).powi(2),
-                        )
-                    })
-                    .filter(|(_, distance)| *distance <= 140. * 140.)
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(center, _)| center)
-            } else {
-                None
-            };
+            let attraction =
+                if f.habitat_goal == HabitatGoal::AscendToDesktop && f.owner_window_id != 0 {
+                    Some(physics::exit_target(f, tank.bounds))
+                } else if f.habitat_goal == HabitatGoal::DiveToChild && f.owner_window_id == 0 {
+                    desktop_shelters
+                        .iter()
+                        .copied()
+                        .map(|center| {
+                            (
+                                center,
+                                (center.0 - f.screen_x).powi(2) + (center.1 - f.screen_y).powi(2),
+                            )
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(center, _)| center)
+                } else if f.habitat_goal == HabitatGoal::DiveToChild {
+                    self.portals
+                        .get(&f.owner_window_id)
+                        .into_iter()
+                        .flatten()
+                        .map(|portal| portal.bounds.center())
+                        .filter(|&(x, y)| {
+                            self.visibility
+                                .get(&f.owner_window_id)
+                                .is_some_and(|regions| {
+                                    regions.iter().any(|&region| covers(region, x, y))
+                                })
+                        })
+                        .min_by(|a, b| {
+                            (a.0 - f.screen_x)
+                                .hypot(a.1 - f.screen_y)
+                                .total_cmp(&(b.0 - f.screen_x).hypot(b.1 - f.screen_y))
+                        })
+                } else {
+                    None
+                };
             let connected = physics::connected_windows(f.owner_window_id, &self.pools);
             physics::steer(
                 f,
@@ -668,7 +707,10 @@ impl World {
                 f.last_portal = None;
             }
             if f.transition_cooldown == 0. && exposed {
-                if let Some(portal) = portal.filter(|p| f.last_portal.as_ref() != Some(&p.target)) {
+                if let Some(portal) = portal.filter(|p| {
+                    f.habitat_goal == HabitatGoal::DiveToChild
+                        && f.last_portal.as_ref() != Some(&p.target)
+                }) {
                     if f.depth < MAX_CONTAINER_DEPTH
                         && rng.gen::<f32>()
                             < dive_probability_for_dt(
@@ -683,22 +725,20 @@ impl World {
                             )
                     {
                         Self::move_to_with_home(f, &portal.target, &self.pools, &root, home);
+                        f.habitat_goal = HabitatGoal::Stay;
                         continue;
                     }
                 }
-                if f.owner_window_id != 0 && physics::at_exit(f, tank.bounds) {
+                if f.habitat_goal == HabitatGoal::AscendToDesktop
+                    && f.owner_window_id != 0
+                    && physics::at_exit(f, tank.bounds)
+                {
                     let child = f.current_container.clone();
                     let parent = container_parent(&child, &root, home);
                     Self::move_to_with_home(f, &parent, &self.pools, &root, home);
-                    if !f.dormant {
-                        if let Some(portal) = self
-                            .portals
-                            .get(&f.owner_window_id)
-                            .and_then(|ps| ps.iter().find(|p| p.target == child))
-                        {
-                            (f.screen_x, f.screen_y) = portal.bounds.center();
-                            f.last_portal = Some(child);
-                        }
+                    Self::emerge_at_parent_portal(f, &child, &self.portals);
+                    if f.depth == 0 {
+                        f.habitat_goal = HabitatGoal::Stay;
                     }
                     continue;
                 }
@@ -762,7 +802,7 @@ fn transfer_owner_with_home(f: &mut Fish, pools: &[WindowPool], root: &Path, hom
 mod tests {
     use super::*;
     fn world() -> World {
-        World::new(
+        let mut world = World::new(
             serde_json::from_str(include_str!("../../assets/config.json")).unwrap(),
             serde_json::from_str(include_str!("../../assets/species.json")).unwrap(),
             "/Desktop".into(),
@@ -773,7 +813,12 @@ mod tests {
                 h: 700,
             },
         )
-        .unwrap()
+        .unwrap();
+        for fish in &mut world.fish {
+            fish.decision_timer = 0.;
+            fish.habitat_goal = HabitatGoal::Stay;
+        }
+        world
     }
     fn quiet_world() -> World {
         let mut w = world();
@@ -868,6 +913,39 @@ mod tests {
     }
 
     #[test]
+    fn decision_timer_changes_goals_and_stay_blocks_daytime_dives() {
+        use rand::rngs::mock::StepRng;
+        let mut w = quiet_world();
+        w.set_containers(vec!["/Desktop/folder".into()]);
+        w.config.base_dive_probability = 1.;
+        let center = w.portals[&0][0].bounds.center();
+        let fish = &mut w.fish[0];
+        (fish.screen_x, fish.screen_y) = center;
+        fish.vx = 0.;
+        fish.vy = 0.;
+        fish.decision_timer = 299.8;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
+        assert_eq!(w.fish[0].depth, 0);
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
+        assert_eq!(w.fish[0].decision_timer, 0.);
+        assert_eq!(w.fish[0].depth, 0);
+        w.fish[0].decision_timer = 299.9;
+        w.step_with_rng(0.1, 23, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].current_container, Path::new("/Desktop/folder"));
+        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
+        w.fish[0].decision_timer = 299.9;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::AscendToDesktop);
+        assert_eq!(w.fish[0].depth, 1);
+        w.fish[0].transition_cooldown = 0.;
+        w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
+        assert_eq!(w.fish[0].depth, 0);
+        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
+    }
+
+    #[test]
     fn virtual_home_portal_wakes_dives_and_exits_to_desktop() {
         use rand::rngs::mock::StepRng;
         let mut w = quiet_world();
@@ -887,6 +965,7 @@ mod tests {
         (fish.screen_x, fish.screen_y) = (400., 300.);
         fish.vx = 0.;
         fish.vy = 0.;
+        fish.habitat_goal = HabitatGoal::DiveToChild;
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
         assert_eq!(w.fish[0].current_container, home);
         assert_eq!(w.fish[0].depth, 1);
@@ -915,6 +994,7 @@ mod tests {
         fish.transition_cooldown = 0.;
         fish.vx = 0.;
         fish.vy = 0.;
+        fish.habitat_goal = HabitatGoal::DiveToChild;
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
         assert_eq!(w.fish[0].current_container, child);
         assert_eq!(w.fish[0].depth, 2);
@@ -930,6 +1010,7 @@ mod tests {
         fish.transition_cooldown = 0.;
         fish.vx = 0.;
         fish.vy = 0.;
+        fish.habitat_goal = HabitatGoal::AscendToDesktop;
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
         assert_eq!(w.fish[0].current_container, Path::new("/Desktop"));
         assert_eq!(w.fish[0].depth, 0);
@@ -967,6 +1048,8 @@ mod tests {
         f.screen_y = 300.;
         f.vx = 0.;
         f.vy = 0.;
+        f.decision_timer = 0.;
+        f.habitat_goal = HabitatGoal::DiveToChild;
         w.config.base_dive_probability = 0.;
         w.step_with_rng(
             0.1,
@@ -1002,6 +1085,7 @@ mod tests {
         w.set_containers(vec!["/Desktop/folder".into()]);
         let position = w.portals[&0][0].bounds.center();
         (w.fish[0].screen_x, w.fish[0].screen_y) = position;
+        w.fish[0].habitat_goal = HabitatGoal::DiveToChild;
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(u64::MAX, 0));
         assert_eq!(w.fish[0].depth, 0);
         w.config.base_dive_probability = 1.;
@@ -1037,6 +1121,7 @@ mod tests {
         let child = w.portals[&10][0].bounds.center();
         (w.fish[0].screen_x, w.fish[0].screen_y) = child;
         w.fish[0].transition_cooldown = 0.;
+        w.fish[0].habitat_goal = HabitatGoal::DiveToChild;
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
         assert_eq!(w.fish[0].current_container, Path::new("/Desktop/a/b"));
         assert_eq!(w.fish[0].depth, 2);
@@ -1046,6 +1131,7 @@ mod tests {
         w.fish[0].screen_x = b.bounds.x as f32;
         w.fish[0].screen_y = b.bounds.center().1;
         w.fish[0].transition_cooldown = 0.;
+        w.fish[0].habitat_goal = HabitatGoal::AscendToDesktop;
         w.step_with_rng(0., 12, (-1000., -1000.), &mut StepRng::new(0, 0));
         assert_eq!(w.fish[0].depth, 1);
         assert_eq!(w.fish[0].owner_window_id, 10);
@@ -1385,6 +1471,8 @@ mod tests {
             Path::new("/Desktop"),
         );
         w.fish[0].transition_cooldown = 0.;
+        w.fish[0].decision_timer = 0.;
+        w.fish[0].habitat_goal = HabitatGoal::AscendToDesktop;
         w.step(0.1, 12, (-1000., -1000.));
         assert_eq!(w.fish[0].depth, 1);
         assert!(w.fish[0].dormant);

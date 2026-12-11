@@ -79,14 +79,18 @@ pub fn steer(
     let dx = f.screen_x - cursor.0;
     let dy = f.screen_y - cursor.1;
     let fleeing = dx * dx + dy * dy < radius * radius;
-    let target = neighbors
-        .food
-        .iter()
-        .filter(|p| neighbors.tanks.contains(&p.owner_window_id))
-        .min_by(|a, b| {
-            ((a.x - f.screen_x).powi(2) + (a.y - f.screen_y).powi(2))
-                .total_cmp(&((b.x - f.screen_x).powi(2) + (b.y - f.screen_y).powi(2)))
-        });
+    let target = (f.habitat_goal == HabitatGoal::Stay)
+        .then(|| {
+            neighbors
+                .food
+                .iter()
+                .filter(|p| neighbors.tanks.contains(&p.owner_window_id))
+                .min_by(|a, b| {
+                    ((a.x - f.screen_x).powi(2) + (a.y - f.screen_y).powi(2))
+                        .total_cmp(&((b.x - f.screen_x).powi(2) + (b.y - f.screen_y).powi(2)))
+                })
+        })
+        .flatten();
     if f.state != FishState::Evacuate {
         f.state = if fleeing {
             FishState::FleeCursor
@@ -176,6 +180,13 @@ pub fn exit_target(f: &Fish, r: Rect) -> (f32, f32) {
     } else {
         top
     }
+}
+
+pub fn steer_to_exit(f: &mut Fish, bounds: Rect, dt: f32) {
+    let (x, y) = exit_target(f, bounds);
+    let length = (x - f.screen_x).hypot(y - f.screen_y).max(1.);
+    f.vx += (x - f.screen_x) / length * 40. * dt;
+    f.vy += (y - f.screen_y) / length * 40. * dt;
 }
 
 pub fn at_exit(f: &Fish, r: Rect) -> bool {

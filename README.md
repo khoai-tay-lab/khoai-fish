@@ -62,16 +62,19 @@ defensive zero-alpha pass.
   portals use GIO icon-position metadata when present and an 84 by 84 hitbox;
   missing positions fall back to a left-column grid. Open folder panes use a
   deterministic grid for their children.
-- While a fish overlaps a portal, each frame applies the per-second probability
-  `base_dive_probability * 0.5^depth`, doubled for inactive species and capped
-  at one. Failed rolls retry while the fish remains over the icon. Nearby closed
-  Desktop folders gently attract fish from within 140 pixels.
+- Fish choose a habitat goal every 300 seconds, with staggered first decisions.
+  During active hours, 80% of folder residents ascend and 80% of Desktop fish
+  stay. Outside active hours, 85% of Desktop fish seek shelter and 85% of folder
+  residents stay. A fish seeking a child steers toward a visible portal and
+  retries on contact using `base_dive_probability * 0.5^depth` per second,
+  doubled outside active hours and capped at one.
 - Fish entering closed files or folders become dormant. Opening a folder wakes
   all its residents inside its content pane. Closing or minimizing it makes
   them dormant again, unless another visible window displays that same folder.
-- Open folders have top and left exit portals to their immediate parent. Active
-  fish steer toward exits; dormant active fish ascend toward the Desktop one
-  level at a time. Container transitions have a two-second cooldown.
+- Open folders have top and left exit portals to their immediate parent. Fish
+  with an ascent goal steer toward them; residents of closed folders ascend one
+  level at a time and reappear at the parent portal. Container transitions have
+  a two-second cooldown.
 - File-open notifications or a unique active-window file-title match evacuate
   every resident exactly one level to its parent with a burst velocity. If the
   parent is closed, residents stay dormant there until it opens.

@@ -10,6 +10,13 @@ pub enum FishState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HabitatGoal {
+    Stay,
+    AscendToDesktop,
+    DiveToChild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -58,6 +65,8 @@ pub struct Fish {
     pub dormant: bool,
     pub transition_cooldown: f32,
     pub last_portal: Option<PathBuf>,
+    pub decision_timer: f32,
+    pub habitat_goal: HabitatGoal,
 }
 #[derive(Debug, Clone)]
 pub struct Food {
