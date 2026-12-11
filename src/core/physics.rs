@@ -92,7 +92,7 @@ pub fn steer(
     cursor: (f32, f32),
     radius: f32,
     speed: f32,
-    attraction: Option<(f32, f32)>,
+    attraction: Option<(f32, f32, f32)>,
     dt: f32,
 ) {
     if f.state == FishState::Evacuate {
@@ -129,12 +129,12 @@ pub fn steer(
         ax += (cx / n - f.screen_x) * 0.15 + (vx / n - f.vx) * 0.5;
         ay += (cy / n - f.screen_y) * 0.15 + (vy / n - f.vy) * 0.5;
     }
-    if let Some((x, y)) = attraction {
+    if let Some((x, y, weight)) = attraction {
         let dx = x - f.screen_x;
         let dy = y - f.screen_y;
         let distance = dx.hypot(dy).max(1.);
-        ax += dx / distance * speed * 1.5;
-        ay += dy / distance * speed * 1.5;
+        ax += dx / distance * speed * 1.5 * weight;
+        ay += dy / distance * speed * 1.5 * weight;
     }
     let dx = f.screen_x - cursor.0;
     let dy = f.screen_y - cursor.1;
@@ -206,12 +206,12 @@ pub fn steer(
     f.vx = f.vx / length * desired;
     f.vy = f.vy / length * desired;
     if !fleeing && target.is_none() {
-        if let Some((x, y)) = attraction {
+        if let Some((x, y, weight)) = attraction {
             let dx = x - f.screen_x;
             let dy = y - f.screen_y;
             let distance = dx.hypot(dy);
             if distance > 1. {
-                let blend = 1. - (-5. * dt).exp();
+                let blend = 1. - (-5. * weight * dt).exp();
                 f.vx += (dx / distance * speed - f.vx) * blend;
                 f.vy += (dy / distance * speed - f.vy) * blend;
             }

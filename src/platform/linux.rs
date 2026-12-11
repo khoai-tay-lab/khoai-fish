@@ -1,6 +1,8 @@
 use super::*;
 use crate::core::types::{Fish, Species};
-use crate::core::world::{intersection, ScreenWindow, MAX_CONTAINER_DEPTH};
+use crate::core::world::{
+    intersection, ScreenWindow, MAX_CONTAINER_DEPTH, RECENT_COLLECTION, STARRED_COLLECTION,
+};
 use notify::{
     event::{AccessKind, AccessMode},
     EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -271,6 +273,22 @@ fn folder_from_title(title: &str, desktop: &Path, directories: &[PathBuf]) -> Op
         return Some(root);
     }
     None
+}
+
+fn nautilus_collection_from_title(title: &str) -> Option<PathBuf> {
+    let name = title
+        .trim()
+        .split_once(" - ")
+        .or_else(|| title.trim().split_once(" \u{2014} "))
+        .map(|(name, _)| name)
+        .unwrap_or(title.trim());
+    if name.eq_ignore_ascii_case("Starred") {
+        Some(STARRED_COLLECTION.into())
+    } else if name.eq_ignore_ascii_case("Recent") {
+        Some(RECENT_COLLECTION.into())
+    } else {
+        None
+    }
 }
 
 const WAYLAND_ERROR: &str = "Wayland/XWayland is not supported: native Wayland application windows are invisible to X11 window tracking, so aquarium occlusion cannot be enforced. Start khoai-fish in a full X11/Xorg desktop session. No overlay was created.";
@@ -1178,12 +1196,18 @@ impl LinuxOverlay {
                 .value;
         }
         let title = String::from_utf8_lossy(&title);
-        let home = self.virtual_home.as_deref().filter(|home| {
-            class_matches(&class, &["nautilus", "org.gnome.nautilus"])
-                && home_from_title(&title, home)
-        });
-        let Some(path) = home
-            .map(Path::to_path_buf)
+        let nautilus = class_matches(&class, &["nautilus", "org.gnome.nautilus"]);
+        let home = self
+            .virtual_home
+            .as_deref()
+            .filter(|home| nautilus && home_from_title(&title, home));
+        let collection = if nautilus {
+            nautilus_collection_from_title(&title)
+        } else {
+            None
+        };
+        let Some(path) = collection
+            .or_else(|| home.map(Path::to_path_buf))
             .or_else(|| folder_from_title(&title, desktop, &self.directories))
         else {
             return Ok(Some((visible, None)));
@@ -1489,6 +1513,152 @@ fn query_gio_icon_positions(paths: &[PathBuf]) -> HashMap<PathBuf, (i32, i32)> {
         }
     }
     positions
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct PreferredFolders {
+    pub bookmarks: Vec<PathBuf>,
+    pub starred: Vec<PathBuf>,
+}
+
+fn file_uri_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let value = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(value, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+}
+
+fn parse_bookmarks(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(file_uri_path)
+        .collect()
+}
+
+fn parse_user_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
+    const KEYS: [&str; 5] = [
+        "XDG_DOCUMENTS_DIR",
+        "XDG_DOWNLOAD_DIR",
+        "XDG_PICTURES_DIR",
+        "XDG_VIDEOS_DIR",
+        "XDG_MUSIC_DIR",
+    ];
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.trim().split_once('=')?;
+            if !KEYS.contains(&key) {
+                return None;
+            }
+            let value = value.trim().trim_matches('"');
+            if let Some(relative) = value
+                .strip_prefix("$HOME/")
+                .or_else(|| value.strip_prefix("${HOME}/"))
+            {
+                Some(home.join(relative))
+            } else if value == "$HOME" || value == "${HOME}" {
+                Some(home.to_path_buf())
+            } else if value.starts_with('/') {
+                Some(PathBuf::from(value))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn parse_tracker_starred(text: &str) -> Vec<PathBuf> {
+    text.split_whitespace()
+        .filter_map(|field| {
+            let field = field.trim_matches(|c: char| matches!(c, '|' | '"' | '<' | '>' | ';'));
+            file_uri_path(field)
+        })
+        .collect()
+}
+
+fn existing_directories(paths: &mut Vec<PathBuf>) {
+    *paths = paths
+        .drain(..)
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path.is_dir())
+        .collect();
+    paths.sort();
+    paths.dedup();
+}
+
+pub fn scan_preferred_folders(home: &Path) -> PreferredFolders {
+    let mut bookmarks = std::fs::read_to_string(home.join(".config/gtk-3.0/bookmarks"))
+        .map(|text| parse_bookmarks(&text))
+        .unwrap_or_default();
+    if let Ok(text) = std::fs::read_to_string(home.join(".config/user-dirs.dirs")) {
+        bookmarks.extend(parse_user_dirs(&text, home));
+    }
+    let mut starred = Command::new("tracker3")
+        .args([
+            "sparql",
+            "-q",
+            "SELECT ?url WHERE { ?u nie:url ?url ; nao:hasTag nao:predefined-tag-favorite }",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_tracker_starred(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default();
+    existing_directories(&mut bookmarks);
+    existing_directories(&mut starred);
+    PreferredFolders { bookmarks, starred }
+}
+
+pub struct PreferredPoller {
+    last_poll: Option<Instant>,
+    pending: Option<Receiver<PreferredFolders>>,
+}
+
+impl PreferredPoller {
+    pub fn new() -> Self {
+        Self {
+            last_poll: None,
+            pending: None,
+        }
+    }
+
+    pub fn poll(&mut self, home: &Path) -> Option<PreferredFolders> {
+        let ready = self
+            .pending
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if ready.is_some() {
+            self.pending = None;
+        }
+        if self.pending.is_none()
+            && self
+                .last_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(15))
+        {
+            let home = home.to_path_buf();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(scan_preferred_folders(&home));
+            });
+            self.pending = Some(receiver);
+            self.last_poll = Some(Instant::now());
+        }
+        ready
+    }
 }
 
 pub struct IconPoller {
@@ -1855,6 +2025,40 @@ mod tests {
         assert_eq!(
             folder_from_title("Downloads - Dolphin", root, &directories),
             None
+        );
+    }
+
+    #[test]
+    fn preferred_sources_parse_paths_and_nautilus_collections() {
+        assert_eq!(
+            file_uri_path("file:///home/test/My%20Work"),
+            Some("/home/test/My Work".into())
+        );
+        assert_eq!(file_uri_path("file://remotehost/folder"), None);
+        assert_eq!(
+            parse_bookmarks("file:///home/test/projects Projects\nhttps://example.com ignored\n"),
+            vec![PathBuf::from("/home/test/projects")]
+        );
+        assert_eq!(parse_user_dirs("XDG_DOCUMENTS_DIR=\"$HOME/Documents\"\nXDG_DOWNLOAD_DIR=\"${HOME}/Downloads\"\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"", Path::new("/home/test")), vec![PathBuf::from("/home/test/Documents"), PathBuf::from("/home/test/Downloads")]);
+        assert_eq!(
+            parse_tracker_starred("url\n| file:///home/test/Star%20Folder |"),
+            vec![PathBuf::from("/home/test/Star Folder")]
+        );
+        assert_eq!(
+            nautilus_collection_from_title("Starred - Files"),
+            Some(STARRED_COLLECTION.into())
+        );
+        assert_eq!(
+            nautilus_collection_from_title("Recent"),
+            Some(RECENT_COLLECTION.into())
+        );
+        assert_eq!(
+            folder_from_title(
+                "projects - Files",
+                Path::new("/home/test/Desktop"),
+                &[PathBuf::from("/home/test/projects")]
+            ),
+            Some(PathBuf::from("/home/test/projects"))
         );
     }
 

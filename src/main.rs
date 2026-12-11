@@ -13,7 +13,7 @@ fn run() -> platform::Result<()> {
         platform::{
             linux::{
                 ding_home_enabled, resolve_desktop_path, scan_desktop, scan_home_directories,
-                DesktopWatcher, IconPoller, LinuxOverlay,
+                DesktopWatcher, IconPoller, LinuxOverlay, PreferredFolders, PreferredPoller,
             },
             FileEvent, FileWatcher, OverlayRenderer, WindowTracker,
         },
@@ -76,6 +76,12 @@ fn run() -> platform::Result<()> {
     world.set_virtual_home(home.clone());
     let mut watcher = DesktopWatcher::new_with_home(&desktop, home.as_deref())?;
     let mut icon_poller = IconPoller::new();
+    let mut preferred_poller = PreferredPoller::new();
+    let mut preferred = PreferredFolders::default();
+    let user_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| desktop.parent().map(std::path::Path::to_path_buf))
+        .ok_or("Cannot resolve home directory")?;
     let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
         let mut paths = scan_desktop(&desktop)?;
         if let Some(home) = &home {
@@ -114,6 +120,14 @@ fn run() -> platform::Result<()> {
             overlay.invalidate_inventory();
             dirty = false;
             last_scan = start;
+        }
+        if let Some(next) = preferred_poller.poll(&user_home) {
+            if next != preferred {
+                preferred = next;
+                world.set_preferred_folders(&preferred.bookmarks, &preferred.starred);
+                world.set_containers(scan_containers()?);
+                overlay.invalidate_inventory();
+            }
         }
         if let Some(positions) = icon_poller.poll(&desktop, &world.containers, home.as_deref()) {
             world.set_desktop_icon_positions(positions);
