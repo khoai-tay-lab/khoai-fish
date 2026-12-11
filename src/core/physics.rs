@@ -89,7 +89,7 @@ pub fn connected_windows(owner: u64, pools: &[WindowPool]) -> Vec<u64> {
 pub fn steer(
     f: &mut Fish,
     neighbors: &Neighbors<'_>,
-    cursor: (f32, f32),
+    cursor: Option<(f32, f32)>,
     radius: f32,
     speed: f32,
     attraction: Option<(f32, f32, f32)>,
@@ -136,9 +136,13 @@ pub fn steer(
         ax += dx / distance * speed * 1.5 * weight;
         ay += dy / distance * speed * 1.5 * weight;
     }
-    let dx = f.screen_x - cursor.0;
-    let dy = f.screen_y - cursor.1;
-    let fleeing = dx * dx + dy * dy < radius * radius;
+    let (dx, dy, fleeing) = if let Some((cursor_x, cursor_y)) = cursor {
+        let dx = f.screen_x - cursor_x;
+        let dy = f.screen_y - cursor_y;
+        (dx, dy, dx * dx + dy * dy < radius * radius)
+    } else {
+        (0., 0., false)
+    };
     let target = (f.habitat_goal == HabitatGoal::Stay)
         .then(|| {
             neighbors
@@ -424,7 +428,7 @@ mod tests {
                 tanks: &[0],
                 pools: &[pool],
             },
-            (-1000., -1000.),
+            Some((-1000., -1000.)),
             50.,
             30.,
             None,

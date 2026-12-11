@@ -1125,11 +1125,7 @@ impl LinuxOverlay {
     }
 
     pub fn active_path(&self) -> Result<Option<PathBuf>> {
-        let reply = self
-            .conn
-            .get_property(false, self.root, self.active_atom, AtomEnum::WINDOW, 0, 1)?
-            .reply()?;
-        let id = reply.value32().and_then(|mut v| v.next()).unwrap_or(0);
+        let id = self.active_window_id()?.unwrap_or(0) as u32;
         if id == 0 || id == self.window {
             return Ok(None);
         }
@@ -1156,6 +1152,18 @@ impl LinuxOverlay {
             Err(e) if vanished_window(e.as_ref()) => Ok(None),
             result => result,
         }
+    }
+
+    pub fn active_window_id(&self) -> Result<Option<u64>> {
+        let reply = self
+            .conn
+            .get_property(false, self.root, self.active_atom, AtomEnum::WINDOW, 0, 1)?
+            .reply()?;
+        Ok(reply
+            .value32()
+            .and_then(|mut values| values.next())
+            .filter(|&id| id != 0 && id != self.root && id != self.window)
+            .map(u64::from))
     }
 }
 impl OverlayRenderer for LinuxOverlay {
@@ -1187,6 +1195,7 @@ impl OverlayRenderer for LinuxOverlay {
                 _ => {}
             }
         }
+        input.active_window_id = self.active_window_id()?;
         Ok(input)
     }
     fn render(&mut self, world: &World) -> Result<()> {

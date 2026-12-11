@@ -146,6 +146,7 @@ fn run() -> platform::Result<()> {
                 active = new_active;
             }
         }
+        world.set_active_interaction(input.active_window_id, input.cursor);
         for (x, y, time) in input.clicks {
             world.handle_click(x, y, time);
         }
