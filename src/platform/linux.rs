@@ -260,6 +260,36 @@ struct WindowAtoms {
     wm_state: u32,
 }
 
+fn is_desktop_surface(
+    has_desktop_type: bool,
+    has_normal_type: bool,
+    class: &[u8],
+    title: &str,
+) -> bool {
+    if has_normal_type && is_file_manager(class) {
+        return false;
+    }
+    if has_desktop_type {
+        return true;
+    }
+    let ding_title = title
+        .strip_prefix("@!")
+        .and_then(|title| title.strip_suffix(";BDHF"))
+        .and_then(|coordinates| coordinates.split_once(','))
+        .is_some_and(|(x, y)| x.parse::<i32>().is_ok() && y.parse::<i32>().is_ok());
+    ding_title
+        || class_matches(
+            class,
+            &[
+                "ding",
+                "desktop-icons-ng",
+                "xfdesktop",
+                "nemo-desktop",
+                "desktop_window",
+            ],
+        )
+}
+
 fn class_matches(class: &[u8], names: &[&str]) -> bool {
     class.split(|&b| b == 0).any(|part| {
         names
@@ -369,6 +399,7 @@ pub struct LinuxOverlay {
     debug_windows: bool,
     debug_lines: RefCell<HashMap<u32, String>>,
     debug_stack: Option<String>,
+    debug_portals: Option<String>,
     fallback: Option<ShapeFallback>,
     render_batch: Option<RenderBatch>,
     back_pixmap: u32,
@@ -701,6 +732,7 @@ impl LinuxOverlay {
             debug_windows: false,
             debug_lines: RefCell::new(HashMap::new()),
             debug_stack: None,
+            debug_portals: None,
             fallback,
             render_batch,
             back_pixmap,
@@ -1199,6 +1231,23 @@ impl OverlayRenderer for LinuxOverlay {
         Ok(input)
     }
     fn render(&mut self, world: &World) -> Result<()> {
+        if self.debug_windows {
+            let targets = world.desktop_closed_portals();
+            let preview: Vec<_> = targets
+                .iter()
+                .take(8)
+                .map(|path| path.display().to_string())
+                .collect();
+            let line = format!(
+                "desktop_icons={} closed_portals={} targets={preview:?}",
+                world.portals.get(&0).map_or(0, Vec::len),
+                targets.len()
+            );
+            if self.debug_portals.as_ref() != Some(&line) {
+                eprintln!("khoai-fish windows: {line}");
+                self.debug_portals = Some(line);
+            }
+        }
         let mut full_copy = false;
         if self.resize_pending {
             let g = self.conn.get_geometry(self.root)?.reply()?;
@@ -1307,11 +1356,15 @@ impl OverlayRenderer for LinuxOverlay {
             batch.queued.clear();
         }
         for f in world.fish.iter().filter(|f| !f.dormant) {
+            let regions = world.fish_visible_regions(f);
+            if regions.is_empty() {
+                continue;
+            }
             let s = world.species.iter().find(|s| s.id == f.species_id).unwrap();
             let drawn = if self.render_batch.is_some() {
-                self.queue_render_fish(f, s, world.fish_visible_regions(f))?
+                self.queue_render_fish(f, s, regions)?
             } else {
-                self.draw_fish(f, s, world.fish_visible_regions(f))?
+                self.draw_fish(f, s, regions)?
             };
             if let Some(rect) = drawn {
                 if let Some(rect) = padded_dirty(self.bounds, rect) {
@@ -1422,6 +1475,7 @@ impl LinuxOverlay {
         self.debug_windows = enabled;
         self.debug_lines.borrow_mut().clear();
         self.debug_stack = None;
+        self.debug_portals = None;
     }
 
     fn debug_window(
@@ -1653,6 +1707,19 @@ impl LinuxOverlay {
         {
             return Ok(None);
         }
+        let mut title = self
+            .conn
+            .get_property(false, id, self.name_atom, AtomEnum::ANY, 0, 1024)?
+            .reply()?
+            .value;
+        if title.is_empty() {
+            title = self
+                .conn
+                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)?
+                .reply()?
+                .value;
+        }
+        let title = String::from_utf8_lossy(&title);
         let geom = self.conn.get_geometry(id)?;
         let pos = self.conn.translate_coordinates(id, self.root, 0, 0)?;
         let frame = self.conn.get_property(
@@ -1678,9 +1745,12 @@ impl LinuxOverlay {
             w: geom.width as i32,
             h: geom.height as i32,
         };
-        let is_desktop = types.contains(&self.window_atoms.desktop)
-            || (types.is_empty()
-                && class_matches(&class, &["xfdesktop", "nemo-desktop", "desktop_window"]));
+        let is_desktop = is_desktop_surface(
+            types.contains(&self.window_atoms.desktop),
+            types.contains(&self.window_atoms.normal),
+            &class,
+            &title,
+        );
         let mut outer = if !is_desktop && extents.len() == 4 {
             Rect {
                 x: client.x - extents[0],
@@ -1719,19 +1789,6 @@ impl LinuxOverlay {
         if is_desktop || !is_normal || !is_file_manager(&class) {
             return Ok(Some((visible, None)));
         }
-        let mut title = self
-            .conn
-            .get_property(false, id, self.name_atom, AtomEnum::ANY, 0, 1024)?
-            .reply()?
-            .value;
-        if title.is_empty() {
-            title = self
-                .conn
-                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)?
-                .reply()?
-                .value;
-        }
-        let title = String::from_utf8_lossy(&title);
         let nautilus = class_matches(&class, &["nautilus", "org.gnome.nautilus"]);
         let home = self
             .virtual_home
@@ -2552,6 +2609,43 @@ mod tests {
         ] {
             assert!(!is_file_manager(class));
         }
+    }
+
+    #[test]
+    fn ding_desktop_identity_does_not_classify_other_gjs_windows() {
+        assert!(is_desktop_surface(true, false, b"gjs\0Gjs\0", ""));
+        assert!(is_desktop_surface(false, false, b"ding\0Ding\0", ""));
+        assert!(is_desktop_surface(
+            false,
+            false,
+            b"gjs\0Gjs\0",
+            "@!0,0;BDHF"
+        ));
+        assert!(is_desktop_surface(
+            false,
+            false,
+            b"gjs\0Gjs\0",
+            "@!1080,0;BDHF"
+        ));
+        assert!(is_desktop_surface(
+            false,
+            false,
+            b"xfdesktop\0Xfdesktop\0",
+            ""
+        ));
+        assert!(!is_desktop_surface(false, false, b"gjs\0Gjs\0", "Home"));
+        assert!(!is_desktop_surface(
+            false,
+            true,
+            b"org.gnome.Nautilus\0Org.gnome.Nautilus\0",
+            "Home"
+        ));
+        assert!(!is_desktop_surface(
+            false,
+            true,
+            b"org.gnome.Nautilus\0Org.gnome.Nautilus\0",
+            "@!0,0;BDHF"
+        ));
     }
 
     #[test]

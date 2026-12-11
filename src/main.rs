@@ -158,7 +158,7 @@ fn run() -> platform::Result<()> {
             remaining -= dt;
         }
         overlay.render(&world)?;
-        let frame = if overlay.has_visible_sprites() {
+        let frame = if overlay.has_visible_sprites() || world.needs_active_frame() {
             active_frame
         } else {
             idle_frame
