@@ -232,15 +232,36 @@ fn rotated_offset(index: usize, len: usize, advance: f32, heading: (f32, f32)) -
     )
 }
 
-const MAX_VISUAL_SLOPE: f32 = 0.7812856;
+const MAX_VISUAL_SLOPE: f32 = 1.;
+const HEAD_PITCH_SLOPE: f32 = 0.3249197;
 
 fn visual_heading(vx: f32, vy: f32, facing_left: bool) -> (f32, f32) {
-    let slope = (vy / vx.abs().max(12.)).clamp(-MAX_VISUAL_SLOPE, MAX_VISUAL_SLOPE);
+    let slope = if vx.abs() < 0.001 && vy.abs() < 0.001 {
+        0.
+    } else {
+        (vy / vx.abs().max(0.001)).clamp(-MAX_VISUAL_SLOPE, MAX_VISUAL_SLOPE)
+    };
     let magnitude = (1. + slope * slope).sqrt();
     (
         (if facing_left { -1. } else { 1. }) / magnitude,
         slope / magnitude,
     )
+}
+
+fn head_glyph(heading: (f32, f32), facing_left: bool) -> char {
+    let pitch = heading.1 / heading.0.abs();
+    match (
+        facing_left,
+        pitch < -HEAD_PITCH_SLOPE,
+        pitch > HEAD_PITCH_SLOPE,
+    ) {
+        (false, true, _) => '◥',
+        (false, _, true) => '◢',
+        (false, _, _) => '❯',
+        (true, true, _) => '◤',
+        (true, _, true) => '◣',
+        (true, _, _) => '❮',
+    }
 }
 
 fn mirrored_glyph(glyph: char, left: bool) -> char {
@@ -329,6 +350,8 @@ fn procedural_ink(glyph: char, x: f32, y: f32) -> bool {
     match glyph {
         '◢' => x + y > -0.25 && x < 0.85 && y < 0.85,
         '◣' => -x + y > -0.25 && x > -0.85 && y < 0.85,
+        '◥' => x - y > -0.25 && x < 0.85 && y > -0.85,
+        '◤' => -x - y > -0.25 && x > -0.85 && y > -0.85,
         '◈' => (x.abs() + y.abs() < 0.95) && (x.abs() + y.abs() > 0.35),
         '❯' | '>' => near(x, 0.6 - y.abs() * 1.15, 0.19),
         '❮' | '<' => near(x, -0.6 + y.abs() * 1.15, 0.19),
@@ -1079,12 +1102,27 @@ impl LinuxOverlay {
         );
         for (row, glyphs, roles) in rows {
             let len = glyphs.chars().count();
+            let head_index = (row == 0)
+                .then(|| {
+                    glyphs
+                        .chars()
+                        .enumerate()
+                        .filter(|(_, glyph)| !glyph.is_whitespace())
+                        .map(|(index, _)| index)
+                        .last()
+                })
+                .flatten();
             for (index, glyph) in glyphs.chars().enumerate() {
                 if glyph == ' ' || count == placed.len() {
                     continue;
                 }
-                let glyph = mirrored_glyph(glyph, fish.facing_left);
-                let (dx, dy) = wave_anchor_offset(
+                let head = head_index == Some(index);
+                let glyph = if head {
+                    head_glyph(heading, fish.facing_left)
+                } else {
+                    mirrored_glyph(glyph, fish.facing_left)
+                };
+                let (mut dx, mut dy) = wave_anchor_offset(
                     index,
                     len,
                     self.char_advance_px * scale,
@@ -1092,6 +1130,11 @@ impl LinuxOverlay {
                     fish.visual_phase,
                     heading,
                 );
+                if head {
+                    let nudge = self.char_advance_px * scale * 0.25;
+                    dx += heading.0 * nudge;
+                    dy += heading.1 * nudge;
+                }
                 let role = roles.as_bytes().get(index).copied().unwrap_or(b'B');
                 let color = match role {
                     b'T' => 0x98000000 | species.color,
@@ -2963,6 +3006,31 @@ mod tests {
             .data
             .iter()
             .any(|&alpha| alpha > 0));
+    }
+
+    #[test]
+    fn snout_follows_level_upward_and_downward_pitch_in_both_directions() {
+        for (vx, vy, left, expected) in [
+            (100., 0., false, '❯'),
+            (100., -20., false, '❯'),
+            (100., 20., false, '❯'),
+            (100., -40., false, '◥'),
+            (100., 40., false, '◢'),
+            (-100., 0., true, '❮'),
+            (-100., -40., true, '◤'),
+            (-100., 40., true, '◣'),
+        ] {
+            let heading = visual_heading(vx, vy, left);
+            assert_eq!(head_glyph(heading, left), expected);
+            assert!(make_glyph_raster(expected, 1)
+                .data
+                .iter()
+                .any(|&alpha| alpha > 0));
+        }
+        let steep = visual_heading(1., -100., false);
+        assert!((steep.1 / steep.0 + 1.).abs() < 1e-5);
+        assert_eq!(head_glyph(steep, false), '◥');
+        assert_eq!(head_glyph(visual_heading(0., 0., false), false), '❯');
     }
 
     // Protocol tests inspect controlled synthetic X11 windows, not desktop coverage.
