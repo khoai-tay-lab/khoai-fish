@@ -66,6 +66,7 @@ pub struct Fish {
     pub transition_cooldown: f32,
     pub last_portal: Option<PathBuf>,
     pub decision_timer: f32,
+    pub offscreen_migration_timer: f32,
     pub habitat_goal: HabitatGoal,
     pub target_food_id: Option<u64>,
 }

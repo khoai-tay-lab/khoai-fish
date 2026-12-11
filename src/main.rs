@@ -82,6 +82,11 @@ fn run() -> platform::Result<()> {
         .map(std::path::PathBuf::from)
         .or_else(|| desktop.parent().map(std::path::Path::to_path_buf))
         .ok_or("Cannot resolve home directory")?;
+    world.set_home_directory(
+        user_home
+            .canonicalize()
+            .unwrap_or_else(|_| user_home.clone()),
+    );
     let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
         let mut paths = scan_desktop(&desktop)?;
         if let Some(home) = &home {

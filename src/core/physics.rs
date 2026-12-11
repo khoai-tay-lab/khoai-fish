@@ -327,6 +327,7 @@ mod tests {
             transition_cooldown: 0.,
             last_portal: None,
             decision_timer: 0.,
+            offscreen_migration_timer: 0.,
             habitat_goal: HabitatGoal::Stay,
             target_food_id: None,
         }
