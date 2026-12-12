@@ -592,6 +592,7 @@ pub struct World {
     folder_identities: HashMap<PathBuf, String>,
     explicit_folder_identities: HashMap<PathBuf, String>,
     folder_representatives: HashMap<String, PathBuf>,
+    activity_initialized: bool,
     usage_dirty: bool,
     prioritize_frequent_targets: bool,
     virtual_home: Option<PathBuf>,
@@ -722,6 +723,9 @@ impl World {
                         1.,
                     ),
                     target_food_id: None,
+                    was_active: false,
+                    emergence_delay: None,
+                    emergence_check_timer: 0.,
                 }
             })
             .collect();
@@ -742,7 +746,7 @@ impl World {
             active_interaction_target: None,
             pools: vec![WindowPool {
                 window_id: 0,
-                target_path: desktop,
+                target_path: desktop.clone(),
                 bounds,
                 is_minimized: false,
             }],
@@ -763,9 +767,13 @@ impl World {
             last_weight_refresh: 0,
             usage_scores: UsageScores::default(),
             last_visited_unix_secs: HashMap::new(),
-            folder_identities: HashMap::new(),
+            folder_identities: HashMap::from([(
+                desktop.clone(),
+                usage::canonical_folder_id(&desktop),
+            )]),
             explicit_folder_identities: HashMap::new(),
             folder_representatives: HashMap::new(),
+            activity_initialized: false,
             usage_dirty: false,
             prioritize_frequent_targets: true,
             virtual_home: None,
@@ -801,6 +809,7 @@ impl World {
         {
             return Ok(false);
         }
+        self.activity_initialized = true;
         let root = self.pools[0].target_path.clone();
         let home = self.home_directory.as_deref();
         let desktop_bounds = self.desktop_swim_rect();
@@ -898,6 +907,7 @@ impl World {
                 * 25.;
             random_heading(fish, speed, &mut rng);
         }
+        self.normalize_fish_aliases();
         Ok(true)
     }
 
@@ -1052,6 +1062,9 @@ impl World {
     }
 
     pub fn set_folder_identities(&mut self, identities: HashMap<PathBuf, String>) {
+        if self.explicit_folder_identities == identities {
+            return;
+        }
         self.explicit_folder_identities = identities;
         self.rebuild_folder_identities();
         self.refresh_migration_weights();
@@ -1079,6 +1092,9 @@ impl World {
                 (path.clone(), id)
             })
             .collect();
+        let root = self.pools[0].target_path.clone();
+        self.folder_identities
+            .insert(root.clone(), usage::canonical_folder_id(&root));
         self.folder_representatives.clear();
         for path in &self.containers {
             let id = &self.folder_identities[path];
@@ -1208,6 +1224,12 @@ impl World {
         paths.sort();
         paths.dedup();
         if self.containers == paths {
+            let previous = self.folder_identities.clone();
+            self.rebuild_folder_identities();
+            if self.folder_identities != previous {
+                self.refresh_migration_weights();
+                self.rebuild_portals();
+            }
             return;
         }
         let missing: Vec<_> = self
@@ -1216,8 +1238,17 @@ impl World {
             .filter(|p| paths.binary_search(p).is_err())
             .cloned()
             .collect();
+        let next_ids: HashSet<_> = paths
+            .iter()
+            .map(|path| {
+                self.explicit_folder_identities
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| usage::canonical_folder_id(path))
+            })
+            .collect();
         for path in missing {
-            if !path.exists() {
+            if !next_ids.contains(&self.folder_id(&path)) {
                 self.removed(&path);
             }
         }
@@ -1940,7 +1971,11 @@ impl World {
             let active = circadian::is_species_active(species, hour);
             let preferred_bonus = physics::behavior_profile(species.behavior).preferred_weight;
             let target = if path == root {
-                let chance = if active { 0.30 } else { 0.70 };
+                let chance = if active {
+                    physics::ACTIVE_DESKTOP_ENTRY_PROBABILITY
+                } else {
+                    0.70
+                };
                 (rng.gen::<f32>() < chance)
                     .then(|| {
                         choose_weighted_target_with_bonus(
@@ -2041,7 +2076,81 @@ impl World {
         self.step_with_rng(dt, hour, cursor, &mut rand::thread_rng());
     }
 
+    fn schedule_active_emergence(&mut self, dt: f32, hour: u32, rng: &mut impl Rng) {
+        let mut due = Vec::new();
+        for (index, fish) in self.fish.iter_mut().enumerate() {
+            let active = self
+                .species
+                .iter()
+                .find(|species| species.id == fish.species_id)
+                .is_some_and(|species| circadian::is_species_active(species, hour));
+            let entering = self.activity_initialized && active && !fish.was_active;
+            fish.was_active = active;
+            if !active {
+                fish.emergence_delay = None;
+                fish.emergence_check_timer = 0.;
+                continue;
+            }
+            if fish.depth == 0 {
+                if entering {
+                    fish.habitat_goal = HabitatGoal::Stay;
+                    fish.decision_timer = 0.;
+                }
+                fish.emergence_delay = None;
+                fish.emergence_check_timer = 0.;
+                continue;
+            }
+            fish.emergence_check_timer += dt.max(0.);
+            if entering || fish.emergence_check_timer >= circadian::HABITAT_DECISION_INTERVAL {
+                fish.emergence_check_timer = 0.;
+                if fish.emergence_delay.is_none()
+                    && physics::should_emerge_on_active_check(rng.gen())
+                {
+                    fish.emergence_delay = Some(rng.gen_range(0.0..2.0));
+                }
+            }
+            if let Some(delay) = &mut fish.emergence_delay {
+                *delay -= dt.max(0.);
+                if *delay <= 0. {
+                    due.push(index);
+                }
+            }
+        }
+        self.activity_initialized = true;
+        let root = self.pools[0].target_path.clone();
+        for index in due {
+            let old = self.fish[index].current_container.clone();
+            let portal = self
+                .portals
+                .get(&0)
+                .into_iter()
+                .flatten()
+                .filter(|portal| old.starts_with(&portal.target))
+                .max_by_key(|portal| portal.target.as_os_str().len())
+                .map(|portal| portal.bounds.center());
+            let fish = &mut self.fish[index];
+            Self::move_to_with_home(
+                fish,
+                &root,
+                &self.pools,
+                &root,
+                self.home_directory.as_deref(),
+            );
+            if let Some(point) = portal {
+                (fish.screen_x, fish.screen_y) = point;
+            }
+            fish.habitat_goal = HabitatGoal::Stay;
+            fish.decision_timer = 0.;
+            fish.emergence_delay = None;
+            fish.emergence_check_timer = 0.;
+            fish.state = FishState::Evacuate;
+            fish.vx = if fish.id & 1 == 0 { -65. } else { 65. };
+            fish.vy = -45.;
+        }
+    }
+
     fn step_with_rng(&mut self, dt: f32, hour: u32, cursor: (f32, f32), rng: &mut impl Rng) {
+        self.schedule_active_emergence(dt, hour, rng);
         self.advance_offscreen(dt, hour, rng);
         for bubble in &mut self.bubbles {
             bubble.age += dt.max(0.);
@@ -2220,7 +2329,7 @@ impl World {
                             &self.migration_weights,
                             profile.preferred_weight,
                         );
-                        (center.0, center.1, weight)
+                        (center.0, center.1, weight.max(1.))
                     });
                     let window = gateway.map(|(pool, inside, _)| {
                         (
@@ -2230,7 +2339,8 @@ impl World {
                                 .window_weights
                                 .get(&pool.window_id)
                                 .copied()
-                                .unwrap_or(1.0),
+                                .unwrap_or(1.0)
+                                .max(1.),
                         )
                     });
                     icon.into_iter().chain(window).min_by(|a, b| {
@@ -2245,7 +2355,7 @@ impl World {
                             &self.migration_weights,
                             profile.preferred_weight,
                         );
-                        (center.0, center.1, weight)
+                        (center.0, center.1, weight.max(1.))
                     })
                 } else if s.behavior == BehaviorArchetype::BottomDweller
                     && f.habitat_goal == HabitatGoal::Stay
@@ -2806,6 +2916,45 @@ mod tests {
         world.set_active_interaction(Some(0), (500.0, 500.0));
         assert_eq!(world.fish[0].current_container, first);
         assert_eq!(world.fish[0].owner_window_id, 9);
+    }
+
+    #[test]
+    fn active_hour_entry_emerges_about_ninety_percent_from_folders() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut world = world();
+        let folder = PathBuf::from("/Desktop/Folder");
+        world.set_containers(vec![folder.clone()]);
+        let species_id = world.fish[0].species_id;
+        let species = world
+            .species
+            .iter_mut()
+            .find(|species| species.id == species_id)
+            .unwrap();
+        species.active_start_hour = 9;
+        species.active_end_hour = 17;
+        let template = world.fish[0].clone();
+        world.fish = (0..1000)
+            .map(|id| {
+                let mut fish = template.clone();
+                fish.id = id;
+                fish.current_container = folder.clone();
+                fish.depth = 1;
+                fish.dormant = true;
+                fish.owner_window_id = u64::MAX;
+                fish.was_active = false;
+                fish
+            })
+            .collect();
+        let mut rng = StdRng::seed_from_u64(7);
+        world.schedule_active_emergence(0., 8, &mut rng);
+        assert!(world.fish.iter().all(|fish| fish.depth == 1));
+        world.schedule_active_emergence(0., 9, &mut rng);
+        world.schedule_active_emergence(2., 9, &mut rng);
+        let emerged = world.fish.iter().filter(|fish| fish.depth == 0).count();
+        assert!((860..=940).contains(&emerged), "emerged={emerged}");
+        world.schedule_active_emergence(300., 9, &mut rng);
+        let after_check = world.fish.iter().filter(|fish| fish.depth == 0).count();
+        assert!(after_check > emerged);
     }
 
     #[test]
@@ -3626,8 +3775,8 @@ mod tests {
         assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
         w.fish[0].decision_timer = 299.9;
         w.step_with_rng(0.1, 12, (-1000., -1000.), &mut StepRng::new(0, 0));
-        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::AscendToDesktop);
-        assert_eq!(w.fish[0].depth, 1);
+        assert_eq!(w.fish[0].habitat_goal, HabitatGoal::Stay);
+        assert_eq!(w.fish[0].depth, 0);
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub fn choose_habitat_goal_for_container(
 ) -> HabitatGoal {
     match (active, depth == 0) {
         (true, true) => {
-            if roll < 0.8 {
+            if roll < 0.9 {
                 HabitatGoal::Stay
             } else {
                 HabitatGoal::DiveToChild
@@ -202,7 +202,7 @@ mod tests {
                         == HabitatGoal::Stay
                 )
                 .count(),
-            8_000
+            9_000
         );
         assert_eq!(
             rolls

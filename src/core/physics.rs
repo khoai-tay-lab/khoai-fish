@@ -2,6 +2,12 @@ use super::types::*;
 pub const FOOD_LIFETIME: f32 = 20.;
 const FOOD_GRAVITY: f32 = 190.;
 const FORAGE_SPEED_MULTIPLIER: f32 = 1.85;
+pub const ACTIVE_EMERGENCE_PROBABILITY: f32 = 0.90;
+pub const ACTIVE_DESKTOP_ENTRY_PROBABILITY: f32 = 0.10;
+
+pub fn should_emerge_on_active_check(roll: f32) -> bool {
+    roll < ACTIVE_EMERGENCE_PROBABILITY
+}
 
 pub fn migration_weight(base: f32, usage_multiplier: f32, manual_multiplier: f32) -> f32 {
     (base.max(0.0) * usage_multiplier.max(0.0) * manual_multiplier.max(0.0)).clamp(0.01, 100.0)
@@ -480,6 +486,9 @@ mod tests {
             bubble_timer: 0.,
             habitat_goal: HabitatGoal::Stay,
             target_food_id: None,
+            was_active: false,
+            emergence_delay: None,
+            emergence_check_timer: 0.,
         }
     }
 

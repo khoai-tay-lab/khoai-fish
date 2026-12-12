@@ -70,7 +70,10 @@ fn desktop_target(path: &Path) -> Option<PathBuf> {
             .or_else(|| line.strip_prefix("Exec="));
         let Some(raw) = raw else { continue };
         let target = if let Some(uri) = raw.strip_prefix("file://") {
-            percent_decode(uri)?
+            let Some(decoded) = percent_decode(uri) else {
+                continue;
+            };
+            decoded
         } else if line.starts_with("Exec=") {
             let mut words = Vec::new();
             let mut word = String::new();
@@ -118,6 +121,16 @@ pub fn folder_target(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn canonical_folder_id(path: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    if let Some(kind) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("khoai-fish-shell-"))
+    {
+        if ["this_pc", "user_profile", "network", "recycle_bin"].contains(&kind) {
+            return format!("shell:{kind}");
+        }
+    }
     let resolved = folder_target(path).unwrap_or_else(|| path.to_path_buf());
     let value = resolved.to_string_lossy();
     let value = value.trim_end_matches(['/', '\\']);

@@ -133,6 +133,9 @@ pub struct Fish {
     pub bubble_timer: f32,
     pub habitat_goal: HabitatGoal,
     pub target_food_id: Option<u64>,
+    pub was_active: bool,
+    pub emergence_delay: Option<f32>,
+    pub emergence_check_timer: f32,
 }
 #[derive(Debug, Clone)]
 pub struct Food {

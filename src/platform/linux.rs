@@ -510,12 +510,20 @@ pub fn visible_applications() -> Result<Vec<AppWindowInfo>> {
                     .map(|part| String::from_utf8_lossy(part).into_owned())
             });
         let Some(class) = class else { continue };
-        let title = conn
+        let mut title = conn
             .get_property(false, id, name_atom, AtomEnum::ANY, 0, 1024)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
             .unwrap_or_default();
+        if title.is_empty() {
+            title = conn
+                .get_property(false, id, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
+                .unwrap_or_default();
+        }
         if title.trim().is_empty()
             || class.to_lowercase().contains("khoai-fish")
             || title.to_lowercase().contains("khoai-fish")
@@ -574,6 +582,16 @@ fn folder_from_title(title: &str, desktop: &Path, directories: &[PathBuf]) -> Op
         .unwrap_or(title);
     if name.eq_ignore_ascii_case("Desktop") {
         return Some(root);
+    }
+    let candidate = PathBuf::from(name);
+    if candidate.is_absolute() && candidate.is_dir() {
+        return candidate.canonicalize().ok();
+    }
+    if let Some(home) = desktop.parent() {
+        let candidate = home.join(name);
+        if candidate.is_dir() {
+            return candidate.canonicalize().ok();
+        }
     }
     None
 }

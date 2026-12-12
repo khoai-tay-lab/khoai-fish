@@ -61,6 +61,9 @@ pub struct DesktopIcons {
 }
 
 fn shell_container(desktop: &Path, label: &str, index: usize) -> PathBuf {
+    if let Some(kind) = shell_kind(label) {
+        return desktop.join(format!("khoai-fish-shell-{kind}"));
+    }
     let mut hash = 0xcbf29ce484222325u64;
     let identity = if label.is_empty() {
         format!("item-{index}")
@@ -183,22 +186,33 @@ fn public_desktop() -> Option<PathBuf> {
     std::env::var_os("PUBLIC").map(|path| PathBuf::from(path).join("Desktop"))
 }
 
-fn is_shell_folder(label: &str) -> bool {
+fn shell_kind(label: &str) -> Option<&'static str> {
     let profile_name = std::env::var_os("USERPROFILE")
         .and_then(|path| PathBuf::from(path).file_name().map(OsStr::to_os_string));
-    [std::env::var_os("USERNAME"), profile_name]
+    if [std::env::var_os("USERNAME"), profile_name]
         .into_iter()
         .flatten()
         .any(|name| name.to_string_lossy().eq_ignore_ascii_case(label))
-        || [
-            "This PC",
-            "Computer",
-            "My Computer",
-            "Network",
-            "Recycle Bin",
-        ]
+    {
+        return Some("user_profile");
+    }
+    if ["This PC", "Computer", "My Computer"]
         .iter()
         .any(|name| name.eq_ignore_ascii_case(label))
+    {
+        return Some("this_pc");
+    }
+    if label.eq_ignore_ascii_case("Network") {
+        return Some("network");
+    }
+    if label.eq_ignore_ascii_case("Recycle Bin") {
+        return Some("recycle_bin");
+    }
+    None
+}
+
+fn is_shell_folder(label: &str) -> bool {
+    shell_kind(label).is_some()
 }
 
 fn classified_icon_path(
@@ -268,14 +282,7 @@ fn classified_icon_path(
 }
 
 fn icon_identity(desktop: &Path, label: &str, path: &Path, com: Option<&ComSession>) -> String {
-    if is_shell_folder(label) {
-        let kind = if std::env::var_os("USERNAME")
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(label))
-        {
-            "user_profile".to_owned()
-        } else {
-            label.to_lowercase().replace(' ', "_")
-        };
+    if let Some(kind) = shell_kind(label) {
         return format!("shell:{kind}");
     }
     let public = public_desktop();
@@ -956,37 +963,45 @@ fn window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&title[..length.max(0) as usize])
 }
 
+fn is_user_app_window(hwnd: HWND, class: &str, title: &str) -> bool {
+    let mut cloaked = 0u32;
+    let visible_dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    } >= 0
+        && cloaked == 0;
+    (unsafe { IsWindowVisible(hwnd) }) != 0
+        && visible_dwm
+        && (unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }) & WS_EX_TOOLWINDOW as i32 == 0
+        && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
+        && !title.trim().is_empty()
+        && !title.to_lowercase().contains("khoai-fish")
+        && ![
+            "MSCTFIME UI",
+            "DDEMLEvent",
+            "CicLoaderWndClass",
+            "Base_PowerMessageWindow",
+            "ForegroundStaging",
+            "IME",
+            "Message",
+            "Progman",
+            "WorkerW",
+            OVERLAY_CLASS,
+        ]
+        .iter()
+        .any(|excluded| class.eq_ignore_ascii_case(excluded))
+}
+
 pub fn visible_applications() -> Vec<AppWindowInfo> {
     let mut found = BTreeMap::<String, AppWindowInfo>::new();
     for hwnd in top_level_windows() {
-        if unsafe { IsWindowVisible(hwnd) } == 0
-            || is_cloaked(hwnd)
-            || unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } & WS_EX_TOOLWINDOW as i32 != 0
-            || !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
-        {
-            continue;
-        }
         let class = window_class(hwnd);
-        if class.is_empty()
-            || [
-                "MSCTFIME UI",
-                "DDEMLEvent",
-                "CicLoaderWndClass",
-                "Base_PowerMessageWindow",
-                "ForegroundStaging",
-                "IME",
-                "Message",
-                "Progman",
-                "WorkerW",
-                OVERLAY_CLASS,
-            ]
-            .iter()
-            .any(|excluded| class.eq_ignore_ascii_case(excluded))
-        {
-            continue;
-        }
         let title = window_title(hwnd);
-        if title.trim().is_empty() || title.to_lowercase().contains("khoai-fish") {
+        if class.is_empty() || !is_user_app_window(hwnd, &class, &title) {
             continue;
         }
         let mut pid = 0;
@@ -1094,6 +1109,16 @@ fn match_folder(
     if matching.len() == 1 {
         return Some(matching[0].clone());
     }
+    let full = PathBuf::from(&title);
+    if full.is_absolute() && full.is_dir() {
+        return full.canonicalize().ok();
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let candidate = PathBuf::from(profile).join(&title);
+        if candidate.is_dir() {
+            return candidate.canonicalize().ok();
+        }
+    }
     let profile = std::env::var_os("USERNAME").map(|name| name.to_string_lossy().to_lowercase());
     (is_shell_folder(&title) || profile.as_deref() == Some(title.as_str()))
         .then(|| shell_container(desktop, &title, 0))
@@ -1120,19 +1145,22 @@ impl WindowTracker for WindowsOverlay {
             };
             let class = window_class(hwnd);
             let is_desktop = class == "Progman" || class == "WorkerW";
+            let title = window_title(hwnd);
             if unsafe { IsIconic(hwnd) } != 0 {
                 continue;
             }
-            let allowed_mode = self
-                .allowed
-                .iter()
-                .find(|rule| rule.class.eq_ignore_ascii_case(&class))
-                .map(|rule| rule.mode);
+            let allowed_mode = is_user_app_window(hwnd, &class, &title)
+                .then(|| {
+                    self.allowed
+                        .iter()
+                        .find(|rule| rule.class.eq_ignore_ascii_case(&class))
+                        .map(|rule| rule.mode)
+                })
+                .flatten();
             if self.debug_windows {
                 eprintln!(
                     "khoai-fish: window class={class} title={} bounds={:?}",
-                    window_title(hwnd),
-                    bounds
+                    title, bounds
                 );
             }
             let id = hwnd as usize as u64;
@@ -1142,9 +1170,8 @@ impl WindowTracker for WindowsOverlay {
                 is_desktop,
             });
             if class == "CabinetWClass" || class == "ExploreWClass" {
-                let target_path =
-                    match_folder(&window_title(hwnd), desktop, paths, &self.shell_labels)
-                        .unwrap_or_else(|| shell_container(desktop, "", id as usize));
+                let target_path = match_folder(&title, desktop, paths, &self.shell_labels)
+                    .unwrap_or_else(|| shell_container(desktop, "", id as usize));
                 let pool_bounds = client_bounds(hwnd).unwrap_or(bounds);
                 pools.push(WindowPool {
                     window_id: id,

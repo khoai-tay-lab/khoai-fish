@@ -149,6 +149,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     let mut last_state_save = previous;
     let mut last_activity = previous;
     let mut last_usage_sample = previous - Duration::from_secs(5);
+    let mut last_focused_window_id = None;
     let mut last_class_refresh = previous - Duration::from_secs(2);
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
@@ -245,9 +246,12 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                     if p.is_file() {
                         world.opened(&p);
                     }
-                    if let Some(parent) = p.parent() {
-                        world.record_folder_usage(parent, usage::unix_time());
-                    }
+                    let folder = if p.is_dir() {
+                        p.as_path()
+                    } else {
+                        p.parent().unwrap_or(&desktop)
+                    };
+                    world.record_folder_usage(folder, usage::unix_time());
                 }
                 FileEvent::Modified(p) => {
                     let folder = if p.is_dir() {
@@ -284,7 +288,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         if let Some(positions) = icon_poller.poll(&desktop, &world.containers, home.as_deref()) {
             world.set_desktop_icon_positions(positions);
         }
-        if overlay.windows_due() {
+        if overlay.windows_due() || input.active_window_id != last_focused_window_id {
             let pools = overlay.windows(&desktop, &world.containers)?;
             let new_active = overlay.active_path()?;
             let classes = if last_class_refresh.elapsed() >= Duration::from_secs(2) {
@@ -316,7 +320,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                 active = new_active;
             }
         }
-        if last_usage_sample.elapsed() >= Duration::from_secs(5) {
+        if last_usage_sample.elapsed() >= Duration::from_secs(5)
+            || input.active_window_id != last_focused_window_id
+        {
             if let Some(id) = input.active_window_id {
                 let folder = world
                     .pools
@@ -331,6 +337,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                 }
             }
             last_usage_sample = start;
+            last_focused_window_id = input.active_window_id;
         }
         world.set_active_interaction(input.active_window_id, input.cursor);
         for (x, y, time) in input.clicks {
@@ -496,6 +503,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     let mut dirty = false;
     let mut active_shell_paths = Vec::new();
     let mut last_usage_sample = previous - Duration::from_secs(5);
+    let mut last_focused_window_id = None;
     let mut last_class_refresh = previous - Duration::from_secs(2);
     loop {
         let start = Instant::now();
@@ -576,9 +584,12 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                     if path.is_file() {
                         world.opened(&path);
                     }
-                    if let Some(parent) = path.parent() {
-                        world.record_folder_usage(parent, usage::unix_time());
-                    }
+                    let folder = if path.is_dir() {
+                        path.as_path()
+                    } else {
+                        path.parent().unwrap_or(&desktop)
+                    };
+                    world.record_folder_usage(folder, usage::unix_time());
                 }
                 FileEvent::Modified(path) => {
                     let folder = if path.is_dir() {
@@ -619,7 +630,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             }
             last_icons = start;
         }
-        if last_windows.elapsed() >= Duration::from_millis(150) {
+        if last_windows.elapsed() >= Duration::from_millis(150)
+            || input.active_window_id != last_focused_window_id
+        {
             let pools = overlay.windows(&desktop, &world.containers)?;
             let classes = if last_class_refresh.elapsed() >= Duration::from_secs(2) {
                 let mut classes = std::collections::HashMap::new();
@@ -654,7 +667,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             world.sync_visibility(overlay.stacking());
             last_windows = start;
         }
-        if last_usage_sample.elapsed() >= Duration::from_secs(5) {
+        if last_usage_sample.elapsed() >= Duration::from_secs(5)
+            || input.active_window_id != last_focused_window_id
+        {
             if let Some(id) = input.active_window_id {
                 let folder = world
                     .pools
@@ -669,6 +684,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                 }
             }
             last_usage_sample = start;
+            last_focused_window_id = input.active_window_id;
         }
         world.set_active_interaction(input.active_window_id, input.cursor);
         for (x, y, time) in input.clicks {
