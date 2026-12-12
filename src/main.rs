@@ -311,7 +311,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             world::World,
         },
         platform::{
-            windows::{desktop_icon_positions, scan_desktop, WindowsOverlay, WindowsWatcher},
+            windows::{
+                desktop_icons, is_shell_container, scan_desktop, WindowsOverlay, WindowsWatcher,
+            },
             FileWatcher, OverlayRenderer, WindowTracker,
         },
     };
@@ -388,7 +390,18 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     world.enable_resize_ejection = app_config.enable_resize_ejection;
     world.set_home_directory(user_home);
     world.set_preferred_folders(&app_config.priority_folders, &[]);
-    world.set_containers(scan_desktop(&desktop)?);
+    let mut initial_paths = scan_desktop(&desktop)?;
+    let initial_icons = desktop_icons(&desktop, &initial_paths);
+    let mut shell_paths = Vec::new();
+    if initial_icons.available {
+        shell_paths = initial_icons.virtual_paths;
+        initial_paths.extend(shell_paths.iter().cloned());
+        overlay.set_shell_labels(initial_icons.labels);
+    }
+    world.set_containers(initial_paths);
+    if initial_icons.available {
+        world.set_desktop_icon_positions(initial_icons.positions);
+    }
     let state_path = daemon::state_path()?;
     world.restore_state(&state_path)?;
     let mut watcher = WindowsWatcher::new(&desktop)?;
@@ -410,6 +423,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     let mut last_icons = previous - Duration::from_secs(10);
     let mut last_state_save = previous;
     let mut dirty = false;
+    let mut active_shell_paths = Vec::new();
     loop {
         let start = Instant::now();
         let mut config_changed = false;
@@ -438,7 +452,10 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| desktop.clone()),
                         );
-                        replacement.set_containers(scan_desktop(&desktop)?);
+                        let mut paths = scan_desktop(&desktop)?;
+                        paths.extend(shell_paths.iter().cloned());
+                        paths.extend(active_shell_paths.iter().cloned());
+                        replacement.set_containers(paths);
                         world = replacement;
                     }
                     world.config.fps = next.fps;
@@ -476,16 +493,43 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         world.advance_feeding(elapsed);
         dirty |= !watcher.events()?.is_empty();
         if dirty && last_scan.elapsed() >= Duration::from_secs(1) {
-            world.set_containers(scan_desktop(&desktop)?);
+            let mut paths = scan_desktop(&desktop)?;
+            paths.extend(shell_paths.iter().cloned());
+            paths.extend(active_shell_paths.iter().cloned());
+            world.set_containers(paths);
             dirty = false;
             last_scan = start;
+            last_icons = start - Duration::from_secs(10);
         }
         if last_icons.elapsed() >= Duration::from_secs(10) {
-            world.set_desktop_icon_positions(desktop_icon_positions(&desktop, &world.containers));
+            let mut paths = scan_desktop(&desktop)?;
+            let icons = desktop_icons(&desktop, &paths);
+            if icons.available {
+                shell_paths = icons.virtual_paths;
+                paths.extend(shell_paths.iter().cloned());
+                paths.extend(active_shell_paths.iter().cloned());
+                world.set_containers(paths);
+                overlay.set_shell_labels(icons.labels);
+                world.set_desktop_icon_positions(icons.positions);
+            }
             last_icons = start;
         }
         if last_windows.elapsed() >= Duration::from_millis(150) {
             let pools = overlay.windows(&desktop, &world.containers)?;
+            let mut open_shell: Vec<_> = pools
+                .iter()
+                .filter(|pool| is_shell_container(&pool.target_path))
+                .map(|pool| pool.target_path.clone())
+                .collect();
+            open_shell.sort();
+            open_shell.dedup();
+            if open_shell != active_shell_paths {
+                active_shell_paths = open_shell;
+                let mut paths = scan_desktop(&desktop)?;
+                paths.extend(shell_paths.iter().cloned());
+                paths.extend(active_shell_paths.iter().cloned());
+                world.set_containers(paths);
+            }
             world.sync_pools(pools, overlay.bounds());
             world.sync_visibility(overlay.stacking());
             last_windows = start;

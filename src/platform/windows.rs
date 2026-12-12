@@ -26,10 +26,7 @@ use windows_sys::Win32::{
         Memory::{
             VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
         },
-        Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-            PROCESS_VM_WRITE,
-        },
+        Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE},
     },
     UI::{
         Controls::{LVIR_BOUNDS, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW},
@@ -40,6 +37,32 @@ use windows_sys::Win32::{
 
 pub const OVERLAY_CLASS: &str = "KhoaiFishOverlay";
 const MASK_SIZE: i32 = 96;
+
+#[derive(Default)]
+pub struct DesktopIcons {
+    pub available: bool,
+    pub positions: HashMap<PathBuf, (i32, i32)>,
+    pub labels: HashMap<String, PathBuf>,
+    pub virtual_paths: Vec<PathBuf>,
+}
+
+fn shell_container(desktop: &Path, label: &str, index: usize) -> PathBuf {
+    let mut hash = 0xcbf29ce484222325u64;
+    let identity = if label.is_empty() {
+        format!("item-{index}")
+    } else {
+        label.to_lowercase()
+    };
+    for byte in identity.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+    desktop.join(format!(".khoai-fish-shell-{hash:016x}"))
+}
+
+pub fn is_shell_container(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".khoai-fish-shell-"))
+}
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -163,6 +186,7 @@ pub struct WindowsOverlay {
     paused: bool,
     shown: bool,
     allowed: Vec<AllowedAppClass>,
+    shell_labels: HashMap<String, PathBuf>,
     stacking: Vec<ScreenWindow>,
     debug_windows: bool,
 }
@@ -208,7 +232,8 @@ impl WindowsOverlay {
             if hwnd.is_null() {
                 return Err(last_error());
             }
-            SetBkMode(mask.dc, TRANSPARENT as i32);
+            SetBkMode(mask.dc, OPAQUE as i32);
+            SetBkColor(mask.dc, 0);
             SetTextColor(mask.dc, 0x00ff_ffff);
             Ok(Self {
                 hwnd,
@@ -222,6 +247,7 @@ impl WindowsOverlay {
                 paused: false,
                 shown: false,
                 allowed: Vec::new(),
+                shell_labels: HashMap::new(),
                 stacking: Vec::new(),
                 debug_windows: false,
             })
@@ -240,6 +266,10 @@ impl WindowsOverlay {
 
     pub fn set_allowed_app_classes(&mut self, classes: &[AllowedAppClass]) {
         self.allowed = classes.to_vec();
+    }
+
+    pub fn set_shell_labels(&mut self, labels: HashMap<String, PathBuf>) {
+        self.shell_labels = labels;
     }
 
     pub fn stacking(&self) -> &[ScreenWindow] {
@@ -309,6 +339,9 @@ impl WindowsOverlay {
         let units: Vec<u16> = glyph.to_string().encode_utf16().collect();
         let mut size = SIZE { cx: 0, cy: 0 };
         unsafe {
+            if GdiFlush() == 0 {
+                return Err(last_error());
+            }
             self.mask.bytes().fill(0);
             let old = SelectObject(self.mask.dc, font);
             let measured =
@@ -327,6 +360,9 @@ impl WindowsOverlay {
             if measured == 0 || drawn == 0 {
                 return Err(last_error());
             }
+            if GdiFlush() == 0 {
+                return Err(last_error());
+            }
         }
         let width = size.cx.clamp(0, MASK_SIZE);
         let height = size.cy.clamp(0, MASK_SIZE);
@@ -335,7 +371,11 @@ impl WindowsOverlay {
         for yy in 0..height {
             for xx in 0..width {
                 let index = ((yy * MASK_SIZE + xx) * 4) as usize;
-                coverage.push(mask[index].max(mask[index + 1]).max(mask[index + 2]));
+                let luma = (u16::from(mask[index]) * 29
+                    + u16::from(mask[index + 1]) * 150
+                    + u16::from(mask[index + 2]) * 77)
+                    / 256;
+                coverage.push(luma as u8);
             }
         }
         Ok(GlyphMask {
@@ -602,6 +642,18 @@ impl OverlayRenderer for WindowsOverlay {
             }
             if !self.shown {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                if SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                ) == 0
+                {
+                    return Err(last_error());
+                }
                 self.shown = true;
             }
         }
@@ -689,11 +741,19 @@ fn client_bounds(hwnd: HWND) -> Option<Rect> {
     }
 }
 
-fn match_folder(title: &str, desktop: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+fn match_folder(
+    title: &str,
+    desktop: &Path,
+    paths: &[PathBuf],
+    shell_labels: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
     if title.eq_ignore_ascii_case("desktop") {
         return Some(desktop.to_path_buf());
     }
     let title = title.to_lowercase();
+    if let Some(path) = shell_labels.get(&title) {
+        return Some(path.clone());
+    }
     let matching: Vec<_> = paths
         .iter()
         .filter(|path| {
@@ -703,7 +763,12 @@ fn match_folder(title: &str, desktop: &Path, paths: &[PathBuf]) -> Option<PathBu
                     .is_some_and(|name| name.to_string_lossy().to_lowercase() == title)
         })
         .collect();
-    (matching.len() == 1).then(|| matching[0].clone())
+    if matching.len() == 1 {
+        return Some(matching[0].clone());
+    }
+    let profile = std::env::var_os("USERNAME").map(|name| name.to_string_lossy().to_lowercase());
+    (title == "this pc" || title == "computer" || profile.as_deref() == Some(title.as_str()))
+        .then(|| shell_container(desktop, &title, 0))
 }
 
 impl WindowTracker for WindowsOverlay {
@@ -748,16 +813,17 @@ impl WindowTracker for WindowsOverlay {
                 bounds,
                 is_desktop,
             });
-            if class == "CabinetWClass" {
-                if let Some(target_path) = match_folder(&window_title(hwnd), desktop, paths) {
-                    let pool_bounds = client_bounds(hwnd).unwrap_or(bounds);
-                    pools.push(WindowPool {
-                        window_id: id,
-                        target_path,
-                        bounds: pool_bounds,
-                        is_minimized: false,
-                    });
-                }
+            if class == "CabinetWClass" || class == "ExploreWClass" {
+                let target_path =
+                    match_folder(&window_title(hwnd), desktop, paths, &self.shell_labels)
+                        .unwrap_or_else(|| shell_container(desktop, "", id as usize));
+                let pool_bounds = client_bounds(hwnd).unwrap_or(bounds);
+                pools.push(WindowPool {
+                    window_id: id,
+                    target_path,
+                    bounds: pool_bounds,
+                    is_minimized: false,
+                });
             } else if let Some(mode) = allowed_mode {
                 let pool_bounds = match mode {
                     WindowMode::FullWindow => client_bounds(hwnd).unwrap_or(bounds),
@@ -856,8 +922,8 @@ fn desktop_list_view() -> Option<HWND> {
     None
 }
 
-pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, (i32, i32)> {
-    let mut positions = HashMap::new();
+pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
+    let mut icons = DesktopIcons::default();
     let mut names = HashMap::new();
     for path in paths.iter().filter(|path| path.parent() == Some(desktop)) {
         for name in [path.file_name(), path.file_stem()].into_iter().flatten() {
@@ -867,24 +933,21 @@ pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<Path
         }
     }
     let Some(list) = desktop_list_view() else {
-        return positions;
+        return icons;
     };
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(list, &mut pid);
         if pid == 0 {
-            return positions;
+            return icons;
         }
         let process = OpenProcess(
-            PROCESS_VM_OPERATION
-                | PROCESS_VM_READ
-                | PROCESS_VM_WRITE
-                | PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
             0,
             pid,
         );
         if process.is_null() {
-            return positions;
+            return icons;
         }
         let remote = VirtualAllocEx(
             process,
@@ -895,7 +958,7 @@ pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<Path
         );
         if remote.is_null() {
             CloseHandle(process);
-            return positions;
+            return icons;
         }
         let mut count = 0usize;
         let valid = SendMessageTimeoutW(
@@ -907,9 +970,10 @@ pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<Path
             50,
             &mut count,
         ) != 0;
-        let mut origin = POINT { x: 0, y: 0 };
-        if valid && ClientToScreen(list, &mut origin) != 0 {
-            for index in 0..count.min(1000) {
+        icons.available = valid;
+        if valid {
+            let screen = virtual_bounds();
+            for index in 0..count.min(i32::MAX as usize) {
                 let mut item_rect = RECT {
                     left: LVIR_BOUNDS as i32,
                     top: 0,
@@ -926,17 +990,21 @@ pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<Path
                 {
                     break;
                 }
-                if SendMessageTimeoutW(
+                let mut result = 0usize;
+                let sent = SendMessageTimeoutW(
                     list,
                     LVM_GETITEMRECT,
                     index,
                     remote as isize,
                     SMTO_ABORTIFHUNG,
                     50,
-                    null_mut(),
-                ) == 0
-                {
+                    &mut result,
+                );
+                if sent == 0 {
                     break;
+                }
+                if result == 0 {
+                    continue;
                 }
                 if ReadProcessMemory(
                     process,
@@ -946,6 +1014,29 @@ pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<Path
                     null_mut(),
                 ) == 0
                 {
+                    continue;
+                }
+                let mut corners = [
+                    POINT {
+                        x: item_rect.left,
+                        y: item_rect.top,
+                    },
+                    POINT {
+                        x: item_rect.right,
+                        y: item_rect.bottom,
+                    },
+                ];
+                MapWindowPoints(list, null_mut(), corners.as_mut_ptr(), 2);
+                let item_bounds = RECT {
+                    left: corners[0].x.min(corners[1].x),
+                    top: corners[0].y.min(corners[1].y),
+                    right: corners[0].x.max(corners[1].x),
+                    bottom: corners[0].y.max(corners[1].y),
+                };
+                let Some(rect) = rect_from_win32(item_bounds) else {
+                    continue;
+                };
+                if !rect.overlaps(&screen) {
                     continue;
                 }
                 let mut item: LVITEMW = zeroed();
@@ -973,47 +1064,56 @@ pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<Path
                 {
                     break;
                 }
-                if SendMessageTimeoutW(
+                let mut text_length = 0usize;
+                let text_available = SendMessageTimeoutW(
                     list,
                     LVM_GETITEMTEXTW,
                     index,
                     remote as isize,
                     SMTO_ABORTIFHUNG,
                     50,
-                    null_mut(),
-                ) == 0
-                {
-                    break;
-                }
+                    &mut text_length,
+                ) != 0
+                    && text_length > 0;
                 let mut name = [0u16; 256];
-                if ReadProcessMemory(
-                    process,
-                    remote.add(512),
-                    name.as_mut_ptr().cast(),
-                    size_of::<[u16; 256]>(),
-                    null_mut(),
-                ) == 0
-                {
-                    continue;
+                let name_read = text_available
+                    && ReadProcessMemory(
+                        process,
+                        remote.add(512),
+                        name.as_mut_ptr().cast(),
+                        size_of::<[u16; 256]>(),
+                        null_mut(),
+                    ) != 0;
+                let label = if name_read {
+                    let end = name
+                        .iter()
+                        .position(|&unit| unit == 0)
+                        .unwrap_or(name.len());
+                    String::from_utf16_lossy(&name[..end])
+                } else {
+                    String::new()
+                };
+                let path = if let Some(path) = names.get(&label.to_lowercase()) {
+                    path.clone()
+                } else {
+                    let path = shell_container(desktop, &label, index);
+                    icons.virtual_paths.push(path.clone());
+                    path
+                };
+                if !label.is_empty() {
+                    icons.labels.insert(label.to_lowercase(), path.clone());
                 }
-                let end = name
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(name.len());
-                let label = String::from_utf16_lossy(&name[..end]);
-                if let Some(path) = names.get(&label.to_lowercase()) {
-                    positions.insert(
-                        path.clone(),
-                        (
-                            origin.x + (item_rect.left + item_rect.right) / 2,
-                            origin.y + (item_rect.top + item_rect.bottom) / 2,
-                        ),
-                    );
-                }
+                icons
+                    .positions
+                    .insert(path, (rect.x + rect.w / 2, rect.y + rect.h / 2));
             }
         }
         VirtualFreeEx(process, remote, 0, MEM_RELEASE);
         CloseHandle(process);
     }
-    positions
+    icons
+}
+
+pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, (i32, i32)> {
+    desktop_icons(desktop, paths).positions
 }
