@@ -1,6 +1,7 @@
 use eframe::egui;
 use khoai_fish::core::{
     config::{self, AllowedAppClass, AppConfig, WindowMode},
+    sprite::{head_glyph, mirrored_glyph, visual_heading, wave_anchor_offset},
     types::BehaviorArchetype,
 };
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
@@ -154,14 +155,33 @@ fn archetype_name(lang: &str, archetype: BehaviorArchetype) -> &'static str {
     I18n(lang).tr(key)
 }
 
+#[cfg(target_os = "linux")]
+fn scan_font(name: &str) -> Option<PathBuf> {
+    let mut directories = vec![PathBuf::from("/usr/share/fonts")];
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.file_name().is_some_and(|file| file == name) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn install_font(ctx: &egui::Context) {
     #[cfg(target_os = "windows")]
-    let candidates = [
+    let primary_candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
     ];
     #[cfg(not(target_os = "windows"))]
-    let candidates = [
+    let primary_candidates = [
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -173,23 +193,95 @@ fn install_font(ctx: &egui::Context) {
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|path| std::fs::read(path).ok());
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
     #[cfg(target_os = "windows")]
     let matched = None;
-    if let Some(bytes) =
-        matched.or_else(|| candidates.iter().find_map(|path| std::fs::read(path).ok()))
-    {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("unicode".into(), egui::FontData::from_owned(bytes).into());
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .insert(0, "unicode".into());
+
+    let primary = matched.or_else(|| {
+        primary_candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+    });
+    #[cfg(target_os = "windows")]
+    let fallback_paths: Vec<PathBuf> = [
+        r"C:\Windows\Fonts\seguisym.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    #[cfg(target_os = "linux")]
+    let fallback_paths: Vec<PathBuf> = [
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "DejaVuSans.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "NotoSansSymbols-Regular.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "NotoSansSymbols2-Regular.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            "NotoSansMono-Regular.ttf",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(path, name)| {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            Some(path)
+        } else if matches!(name, "DejaVuSans.ttf" | "NotoSansSymbols2-Regular.ttf") {
+            scan_font(name)
+        } else {
+            None
         }
+    })
+    .collect();
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let fallback_paths: Vec<PathBuf> = Vec::new();
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded = false;
+    let mut seen = BTreeSet::new();
+    if let Some(path) = primary {
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts.font_data.insert(
+                "unicode_ui".into(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, "unicode_ui".into());
+            }
+            seen.insert(path);
+            loaded = true;
+        }
+    }
+    for (index, path) in fallback_paths.into_iter().enumerate() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = format!("symbol_{index}");
+            fonts
+                .font_data
+                .insert(name.clone(), egui::FontData::from_owned(bytes).into());
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().push(name.clone());
+            }
+            loaded = true;
+        }
+    }
+    if loaded {
         ctx.set_fonts(fonts);
     }
 }
@@ -199,6 +291,79 @@ fn color_editor(ui: &mut egui::Ui, label: &str, color: &mut [u8; 4]) {
         ui.label(label);
         ui.color_edit_button_srgba_unmultiplied(color);
     });
+}
+
+fn draw_fish_preview(ui: &egui::Ui, rect: egui::Rect, species: &config::SpeciesConfig) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(15, 35, 55));
+    let time = ui.input(|input| input.time) as f32;
+    let swim_phase = time * species.speed * 0.5;
+    let travel = (rect.width() * 0.5 - 65.0).max(0.0);
+    let x = rect.center().x + swim_phase.sin() * travel;
+    let y = rect.center().y + (time * species.speed * 1.6).sin() * 12.0;
+    let vx = swim_phase.cos() * travel * species.speed * 0.5;
+    let vy = (time * species.speed * 1.6).cos() * 19.2 * species.speed;
+    let facing_left = vx < 0.0;
+    let heading = visual_heading(vx, vy, facing_left);
+    let runtime = species.to_runtime(0);
+    let advance = 18.0 * species.scale;
+    let font = egui::FontId::proportional(25.0 * species.scale);
+    let rows = std::iter::once((0_i8, runtime.sprite.as_str(), runtime.roles.as_str())).chain(
+        runtime
+            .extra_rows
+            .iter()
+            .map(|row| (row.offset, row.glyphs.as_str(), row.roles.as_str())),
+    );
+    for (row, glyphs, roles) in rows {
+        let len = glyphs.chars().count();
+        let head_index = (row == 0)
+            .then(|| {
+                glyphs
+                    .chars()
+                    .enumerate()
+                    .filter(|(_, glyph)| !glyph.is_whitespace())
+                    .map(|(index, _)| index)
+                    .last()
+            })
+            .flatten();
+        for (index, glyph) in glyphs.chars().enumerate() {
+            if glyph.is_whitespace() {
+                continue;
+            }
+            let head = head_index == Some(index);
+            let displayed = if head {
+                head_glyph(heading, facing_left, glyph)
+            } else {
+                mirrored_glyph(glyph, facing_left)
+            };
+            let (mut dx, mut dy) = wave_anchor_offset(
+                index,
+                len,
+                advance,
+                row as f32 * 10.0 * species.scale,
+                time * 0.8,
+                heading,
+            );
+            if head {
+                dx += heading.0 * advance * 0.25;
+                dy += heading.1 * advance * 0.25;
+            }
+            let rgba = match roles.as_bytes().get(index).copied().unwrap_or(b'B') {
+                b'T' => species.tail_color,
+                b'A' => species.accent_color,
+                b'E' => species.head_color,
+                _ => species.body_color,
+            };
+            painter.text(
+                egui::pos2(x + dx, y + dy),
+                egui::Align2::CENTER_CENTER,
+                displayed,
+                font.clone(),
+                egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]),
+            );
+        }
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 struct FishUi {
@@ -266,40 +431,7 @@ impl FishUi {
             egui::vec2(ui.available_width(), 120.0),
             egui::Sense::hover(),
         );
-        ui.painter()
-            .rect_filled(rect, 8.0, egui::Color32::from_rgb(15, 35, 55));
-        let phase = ui.input(|input| input.time) as f32;
-        let x = rect.left()
-            + 30.0
-            + (phase * species.speed * 0.5).sin().mul_add(
-                (rect.width() - 100.0).max(0.0) * 0.5,
-                (rect.width() - 100.0).max(0.0) * 0.5,
-            );
-        let y = rect.center().y + (phase * species.speed * 1.6).sin() * 12.0;
-        let font = egui::FontId::proportional(25.0 * species.scale);
-        let mut offset = 0.0;
-        let mut body = species.body_glyph.chars();
-        let accent = body
-            .next()
-            .map(|glyph| glyph.to_string())
-            .unwrap_or_default();
-        let rest: String = body.collect();
-        for (glyph, color) in [
-            (species.tail_glyph.as_str(), species.tail_color),
-            (accent.as_str(), species.accent_color),
-            (rest.as_str(), species.body_color),
-            (species.head_glyph.as_str(), species.head_color),
-        ] {
-            ui.painter().text(
-                egui::pos2(x + offset, y),
-                egui::Align2::LEFT_CENTER,
-                glyph,
-                font.clone(),
-                egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]),
-            );
-            offset += glyph.chars().count() as f32 * 18.0 * species.scale;
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        draw_fish_preview(ui, rect, species);
         egui::Grid::new("species_grid")
             .num_columns(2)
             .show(ui, |ui| {
