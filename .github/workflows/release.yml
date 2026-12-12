@@ -49,22 +49,15 @@ jobs:
             libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev
 
-      - name: Build Linux binaries
+      - name: Build Linux binary
         run: |
-          cargo build --release --bins
+          cargo build --release
           cp target/release/khoai-fish khoai-fish-linux-x86_64
-          cp target/release/khoai-fish-ui khoai-fish-ui-linux-x86_64
 
       - uses: actions/upload-artifact@v4
         with:
           name: khoai-fish-linux-x86_64
           path: khoai-fish-linux-x86_64
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: khoai-fish-ui-linux-x86_64
-          path: khoai-fish-ui-linux-x86_64
           if-no-files-found: error
 
   build-windows:
@@ -76,24 +69,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Windows binaries with MSVC
-        run: cargo build --release --bins
+      - name: Build Windows binary with MSVC
+        run: cargo build --release
 
       - name: Name release binaries
         run: |
           Copy-Item target/release/khoai-fish.exe khoai-fish-windows-x86_64.exe
-          Copy-Item target/release/khoai-fish-ui.exe khoai-fish-ui-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: khoai-fish-windows-x86_64.exe
           path: khoai-fish-windows-x86_64.exe
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: khoai-fish-ui-windows-x86_64.exe
-          path: khoai-fish-ui-windows-x86_64.exe
           if-no-files-found: error
 
   publish-release:
@@ -108,17 +94,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: khoai-fish-ui-linux-x86_64
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
           name: khoai-fish-windows-x86_64.exe
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: khoai-fish-ui-windows-x86_64.exe
           path: dist
 
       - name: Create GitHub Release and upload artifacts
@@ -130,6 +106,4 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/khoai-fish-linux-x86_64
-            dist/khoai-fish-ui-linux-x86_64
             dist/khoai-fish-windows-x86_64.exe
-            dist/khoai-fish-ui-windows-x86_64.exe

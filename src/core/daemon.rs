@@ -164,30 +164,6 @@ impl Drop for PidGuard {
     }
 }
 
-pub fn daemon_binary() -> io::Result<PathBuf> {
-    let name = if cfg!(target_os = "windows") {
-        "khoai-fish.exe"
-    } else {
-        "khoai-fish"
-    };
-    let sibling = std::env::current_exe()?.with_file_name(name);
-    if sibling.is_file() {
-        return sibling.canonicalize();
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&paths) {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return candidate.canonicalize();
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("{name} was not found next to the UI or in PATH"),
-    ))
-}
-
 pub fn stop() -> io::Result<()> {
     let Some(pid) = running_pid()? else {
         return Ok(());
@@ -236,9 +212,10 @@ pub fn start() -> io::Result<()> {
     if running_pid()?.is_some() {
         return Ok(());
     }
-    let binary = daemon_binary()?;
+    let binary = std::env::current_exe()?.canonicalize()?;
     let mut command = Command::new(binary);
     command
+        .arg("--daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

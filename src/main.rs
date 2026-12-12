@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ui;
+
 #[cfg(target_os = "linux")]
 use khoai_fish::core;
 use khoai_fish::platform;
 
 #[cfg(target_os = "linux")]
-fn run() -> platform::Result<()> {
+fn run_daemon(args: &[String]) -> platform::Result<()> {
     use crate::{
         core::{
             circadian,
@@ -31,11 +33,6 @@ fn run() -> platform::Result<()> {
         },
         time::{Duration, Instant},
     };
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help") {
-        println!("khoai-fish [--config PATH] [--species PATH] [--debug-windows]\nRequires X11, SHAPE and an existing Desktop directory. Ctrl-C stops the aquarium.");
-        return Ok(());
-    }
     let mut config_path = config::config_path()?;
     let mut species_path = None;
     let mut debug_windows = false;
@@ -291,13 +288,30 @@ fn run() -> platform::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "windows")]
-fn run() -> platform::Result<()> {
+fn run_daemon(_args: &[String]) -> platform::Result<()> {
     let _pid_guard = khoai_fish::core::daemon::PidGuard::acquire()?;
     platform::windows::WindowsOverlay::new().map(|_| ())
 }
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn run() -> platform::Result<()> {
+fn run_daemon(_args: &[String]) -> platform::Result<()> {
     Err("Only Linux X11 is currently implemented".into())
+}
+
+fn run() -> platform::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("Usage: khoai-fish [--daemon [--config PATH] [--species PATH] [--debug-windows]]\nRun without arguments to open the configuration window. The daemon requires Linux X11.");
+        return Ok(());
+    }
+    if args.is_empty() {
+        return ui::run().map_err(|error| error.to_string().into());
+    }
+    let daemon_args = if args[0] == "--daemon" {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+    run_daemon(daemon_args)
 }
 fn main() {
     if let Err(e) = run() {

@@ -23,7 +23,7 @@
 
 </div>
 
-> **Platform status:** The aquarium runs on Linux X11. The Windows binaries and bilingual configuration app build, but the Windows overlay backend is still a nonfunctional stub. The `--update` CLI option is not implemented; reinstall the latest release files to update. The UI's update button opens the release page.
+> **Platform status:** The aquarium runs on Linux X11. The unified Windows app builds and opens the bilingual configuration window, but the Windows overlay backend is still a nonfunctional stub. The `--update` CLI option is not implemented; reinstall the latest release file to update. The UI's update button opens the release page.
 
 ## Features
 
@@ -32,7 +32,7 @@
 | Desktop aquarium | Animates fish on exposed wallpaper and in supported folder windows without intercepting mouse input. |
 | Folder ecosystem | Tracks files and folders through depth four; fish dive, ascend, sleep in closed containers, and react to file opens. |
 | Species | Ships 12 species with five archetypes, local-hour schedules, Unicode sprites, directional heads, and per-part RGBA colors. |
-| Configuration | Shares one JSON file between the daemon and separate `khoai-fish-ui` app. Linux hot-reloads saved changes. |
+| Configuration | Shares one JSON file between the GUI and daemon modes of `khoai-fish`. Linux hot-reloads saved changes. |
 | Configuration app | Provides a live preview, window-class modes, priority folders, effects, autostart, and instant English/Vietnamese switching. |
 
 Defaults: 75 fish at 30 FPS. Supported ranges: 1–1,000 fish and 1–120 FPS.
@@ -43,38 +43,38 @@ Defaults: 75 fish at 30 FPS. Supported ranges: 1–1,000 fish and 1–120 FPS.
 
 Download the x86-64 files from [GitHub Releases](https://github.com/khoai-tay-lab/khoai-fish/releases). A release must be published before the `latest/download` links work.
 
-| Platform | Aquarium binary | Configuration app |
-| --- | --- | --- |
-| Linux X11 | [`khoai-fish-linux-x86_64`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64) | [`khoai-fish-ui-linux-x86_64`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-linux-x86_64) |
-| Windows | [`khoai-fish-windows-x86_64.exe`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-windows-x86_64.exe) | [`khoai-fish-ui-windows-x86_64.exe`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-windows-x86_64.exe) |
+| Platform | Unified executable |
+| --- | --- |
+| Linux X11 | [`khoai-fish-linux-x86_64`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64) |
+| Windows | [`khoai-fish-windows-x86_64.exe`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-windows-x86_64.exe) |
 
 ### Linux X11
 
-Install both binaries into `~/.local/bin` with one command:
+Install the executable into `~/.local/bin` with one command:
 
 ```sh
-mkdir -p "$HOME/.local/bin" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64 -o "$HOME/.local/bin/khoai-fish" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-linux-x86_64 -o "$HOME/.local/bin/khoai-fish-ui" && chmod +x "$HOME/.local/bin/khoai-fish" "$HOME/.local/bin/khoai-fish-ui"
+mkdir -p "$HOME/.local/bin" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64 -o "$HOME/.local/bin/khoai-fish" && chmod +x "$HOME/.local/bin/khoai-fish"
 ```
 
-Launch the configurator with `~/.local/bin/khoai-fish-ui`. **Start with session** is enabled by default for new configurations. Confirm **Save & Apply** to write `~/.config/autostart/khoai-fish.desktop` and start the aquarium. For a foreground run, start `~/.local/bin/khoai-fish`. Add `~/.local/bin` to `PATH` if desired.
+Run `~/.local/bin/khoai-fish` to open the configurator. **Start with session** is enabled by default for new configurations. Confirm **Save & Apply** to write `~/.config/autostart/khoai-fish.desktop` and start the aquarium in daemon mode. For a foreground daemon run, use `~/.local/bin/khoai-fish --daemon`. Add `~/.local/bin` to `PATH` if desired.
 
 A **full X11/Xorg session** is required, with X11 SHAPE, XInput2, an EWMH window manager, an existing Desktop directory, and a compositor for ARGB transparency. Wayland and XWayland sessions are rejected: X11 cannot enumerate native Wayland windows to clip the overlay safely. Changing `DISPLAY` or running only this app through XWayland does not solve that limit.
 
 The Desktop path comes from `xdg-user-dir DESKTOP` when available, with `~/Desktop` as the fallback. The configured path must exist.
 
-Run the install command again to replace both binaries with the latest release. `khoai-fish --update` is not available.
+Run the install command again to replace the executable with the latest release. `khoai-fish --update` is not available.
 
 ### Windows
 
-Download both Windows files from the table into the same directory, then rename them to `khoai-fish.exe` and `khoai-fish-ui.exe`. The UI finds the daemon beside itself or in `PATH`. Run `khoai-fish-ui.exe` to edit settings; its **EN / VI** switch changes language immediately. Confirm **Save & Apply** to write the Windows configuration file. **Start with session** creates or removes `khoai-fish.bat` in the Windows Startup folder.
+Download `khoai-fish-windows-x86_64.exe` and rename it to `khoai-fish.exe`. Double-click it to open the configuration window; its **EN / VI** switch changes language immediately. Confirm **Save & Apply** to write the Windows configuration file. **Start with session** creates or removes `khoai-fish.bat` in the Windows Startup folder, which launches the same executable with `--daemon`.
 
-The Windows aquarium renderer, Explorer window tracker, and file watcher are not implemented. The daemon exits with an error instead of displaying fish, even when Startup is enabled. To update the app, replace the downloaded files. The UI update button opens the release page; `--update` does not perform an update.
+The Windows aquarium renderer, Explorer window tracker, and file watcher are not implemented. Daemon mode exits with an error instead of displaying fish, even when Startup is enabled. To update the app, replace the downloaded file. The UI update button opens the release page; `--update` does not perform an update.
 
 ## Configuration & UI
 
 ### Visual configuration
 
-The separate `khoai-fish-ui` app keeps GUI dependencies out of the running daemon. Keep it beside the daemon binary when enabling autostart.
+The single `khoai-fish` executable opens the GUI by default and runs the aquarium only with `--daemon`. Daemon mode does not initialize the GUI.
 
 | Tab | Controls |
 | --- | --- |
@@ -112,14 +112,17 @@ Glyphs stay upright while their positions tilt and undulate. The renderer select
 
 ## CLI & Build from Source
 
-### Daemon options
+### Launch modes and daemon options
 
 ```text
-khoai-fish [--config PATH] [--species PATH] [--debug-windows]
+khoai-fish
+khoai-fish --daemon [--config PATH] [--species PATH] [--debug-windows]
 ```
 
 | Option | Behavior |
 | --- | --- |
+| No arguments | Open the bilingual configuration GUI. |
+| `--daemon` | Run the aquarium without opening the GUI. |
 | `--config PATH` | Load and watch an alternate shared config file on Linux. |
 | `--species PATH` | Load a legacy species JSON asset for this session; it does not overwrite the shared config. |
 | `--debug-windows` | Log changing X11 window diagnostics to stderr. |
@@ -129,7 +132,7 @@ khoai-fish [--config PATH] [--species PATH] [--debug-windows]
 Example:
 
 ```sh
-khoai-fish --debug-windows 2> /tmp/khoai-fish-windows.log
+khoai-fish --daemon --debug-windows 2> /tmp/khoai-fish-windows.log
 ```
 
 The diagnostic log includes window and frame IDs, stacking order, escaped `WM_CLASS` and titles, bounds, classification, visibility, hidden state, and workspace. It prints an initial snapshot and subsequent changes. `Desktop`, `AllowedFileManager`, and `Occluder` identify roles; `included=false` explains omissions. The overlay's own window ID is excluded. Titles are logged only with this flag. Stop a foreground aquarium with Ctrl-C or `SIGTERM`.
@@ -142,17 +145,17 @@ Install Rust and the X11/GTK development packages. On Debian or Ubuntu:
 sudo apt-get update
 sudo apt-get install -y libx11-dev libxrender-dev libxfixes-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 cargo test
-cargo build --release --bins
+cargo build --release
 ```
 
-Outputs are `target/release/khoai-fish` and `target/release/khoai-fish-ui`. Regular unit tests do not open an overlay. Build the Windows binaries natively with the MSVC Rust toolchain and Visual Studio C++ Build Tools, as the release workflow does on `windows-latest`:
+The output is `target/release/khoai-fish`. Regular unit tests do not open an overlay. Build the Windows executable natively with the MSVC Rust toolchain and Visual Studio C++ Build Tools, as the release workflow does on `windows-latest`:
 
 ```powershell
 cargo test
-cargo build --release --bins
+cargo build --release
 ```
 
-Outputs are `target\release\khoai-fish.exe` and `target\release\khoai-fish-ui.exe`. A successful Windows build does not imply a working Windows overlay.
+The output is `target\release\khoai-fish.exe`. A successful Windows build does not imply a working Windows overlay.
 
 The ignored pixel-clearing tests require a composited X11 session:
 
@@ -168,8 +171,8 @@ cargo test platform::linux::tests -- --ignored --test-threads=1
 | --- | --- |
 | `src/core` | Species, circadian rules, flocking, food, folder ownership, shared configuration. |
 | `src/platform` | Renderer, window tracker, and watcher traits; Linux X11 implementation and Windows stubs. |
-| `src/bin/khoai-fish-ui.rs` | Separate `eframe`/`egui` GUI with `rfd` folder selection. |
-| `src/main.rs` | Linux event loop, file watching, config reload, simulation steps, and state saves. |
+| `src/ui.rs` | `eframe`/`egui` GUI with `rfd` folder selection. |
+| `src/main.rs` | GUI/daemon dispatch, Linux event loop, file watching, config reload, simulation steps, and state saves. |
 
 Linux uses one 32-bit ARGB override-redirect window. XRender confirms alpha support and batches cached glyph masks by color. Each frame clears and copies only dirty sprite rectangles. Per-character geometric clip regions use a dedicated drawing GC; another GC clears and copies with `GXcopy` and all planes enabled. A final zero-alpha pass clears pixels outside exposed aquarium regions. The input shape is always empty; ARGB windows never use a bounding shape. Servers without an ARGB visual use a one-bit XShape fallback.
 

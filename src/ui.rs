@@ -1,4 +1,3 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
 use khoai_fish::core::{
     config::{self, AllowedAppClass, AppConfig, WindowMode},
@@ -972,7 +971,7 @@ fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     let entry = directory.join("khoai-fish.desktop");
     if enabled {
         std::fs::create_dir_all(&directory)?;
-        let daemon = daemon::daemon_binary()?;
+        let daemon = std::env::current_exe()?.canonicalize()?;
         let escaped = daemon
             .display()
             .to_string()
@@ -983,7 +982,7 @@ fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
             .replace('`', "\\`");
         std::fs::write(
             &entry,
-            format!("[Desktop Entry]\nType=Application\nName=khoai-fish\nExec=\"{escaped}\"\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n"),
+            format!("[Desktop Entry]\nType=Application\nName=khoai-fish\nExec=\"{escaped}\" --daemon\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n"),
         )?;
     } else if entry.exists() {
         std::fs::remove_file(entry)?;
@@ -999,11 +998,11 @@ fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     remove_if_present(&startup.join("khoai-fish.cmd"))?;
     if enabled {
         std::fs::create_dir_all(&startup)?;
-        let daemon = daemon::daemon_binary()?;
+        let daemon = std::env::current_exe()?.canonicalize()?;
         std::fs::write(
             script,
             format!(
-                "@echo off\r\nstart \"\" \"{}\"\r\n",
+                "@echo off\r\nstart \"\" \"{}\" --daemon\r\n",
                 daemon.display().to_string().replace('%', "%%")
             ),
         )?;
@@ -1027,7 +1026,7 @@ fn sync_autostart(_enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn main() -> eframe::Result {
+pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 720.0])
@@ -1035,7 +1034,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "khoai-fish-ui",
+        "khoai-fish",
         options,
         Box::new(|cc| {
             FishUi::new(&cc.egui_ctx)
