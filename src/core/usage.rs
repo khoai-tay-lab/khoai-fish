@@ -120,6 +120,91 @@ pub fn folder_target(path: &Path) -> Option<PathBuf> {
     }
 }
 
+pub fn sanitize_windows_desktop_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn windows_path_id(path: &Path) -> String {
+    let value = path.to_string_lossy().replace('/', "\\");
+    let value = if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{unc}")
+    } else if let Some(local) = value.strip_prefix("\\\\?\\") {
+        local.to_owned()
+    } else {
+        value
+    };
+    let trimmed = value.trim_end_matches('\\');
+    let value = if trimmed.is_empty() || trimmed.ends_with(':') {
+        value.as_str()
+    } else {
+        trimmed
+    };
+    format!("folder:{}", value.to_lowercase())
+}
+
+fn windows_profile_id(profile: &Path) -> String {
+    windows_path_id(profile)
+}
+
+pub fn windows_shell_kind(
+    label: &str,
+    profile: Option<&Path>,
+    username: Option<&str>,
+) -> Option<&'static str> {
+    let label = sanitize_windows_desktop_label(label);
+    if ["This PC", "Computer", "My Computer"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&label))
+    {
+        return Some("this_pc");
+    }
+    let profile_name = profile.and_then(|path| {
+        path.to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::to_owned)
+    });
+    if username.is_some_and(|name| name.eq_ignore_ascii_case(&label))
+        || profile_name.is_some_and(|name| name.eq_ignore_ascii_case(&label))
+    {
+        return Some("user_profile");
+    }
+    if label.eq_ignore_ascii_case("Network") {
+        return Some("network");
+    }
+    if label.eq_ignore_ascii_case("Recycle Bin") {
+        return Some("recycle_bin");
+    }
+    None
+}
+
+pub fn windows_shell_label_id(
+    label: &str,
+    profile: Option<&Path>,
+    username: Option<&str>,
+) -> Option<String> {
+    let kind = windows_shell_kind(label, profile, username)?;
+    if kind == "user_profile" {
+        return Some(profile.map_or_else(
+            || "folder:shell:user_profile".to_owned(),
+            windows_profile_id,
+        ));
+    }
+    Some(format!("folder:shell:{kind}"))
+}
+
 pub fn canonical_folder_id(path: &Path) -> String {
     #[cfg(target_os = "windows")]
     if let Some(kind) = path
@@ -128,20 +213,31 @@ pub fn canonical_folder_id(path: &Path) -> String {
         .and_then(|name| name.strip_prefix("khoai-fish-shell-"))
     {
         if ["this_pc", "user_profile", "network", "recycle_bin"].contains(&kind) {
-            return format!("shell:{kind}");
+            if kind == "user_profile" {
+                let profile = std::env::var_os("USERPROFILE").map(|path| {
+                    let path = PathBuf::from(path);
+                    fs::canonicalize(&path).unwrap_or(path)
+                });
+                return profile.as_deref().map_or_else(
+                    || "folder:shell:user_profile".to_owned(),
+                    windows_profile_id,
+                );
+            }
+            return format!("folder:shell:{kind}");
         }
     }
     let resolved = folder_target(path).unwrap_or_else(|| path.to_path_buf());
-    let value = resolved.to_string_lossy();
-    let value = value.trim_end_matches(['/', '\\']);
-    let value = if value.is_empty() || (cfg!(windows) && value.ends_with(':')) {
-        resolved.to_string_lossy().into_owned()
-    } else {
-        value.to_owned()
-    };
-    if cfg!(windows) {
-        format!("folder:{}", value.to_lowercase())
-    } else {
+    #[cfg(target_os = "windows")]
+    return windows_path_id(&resolved);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let value = resolved.to_string_lossy();
+        let value = value.trim_end_matches(['/', '\\']);
+        let value = if value.is_empty() || (cfg!(windows) && value.ends_with(':')) {
+            resolved.to_string_lossy().into_owned()
+        } else {
+            value.to_owned()
+        };
         format!("folder:{value}")
     }
 }
@@ -238,6 +334,39 @@ impl UsageScores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_desktop_shell_labels_use_canonical_folder_ids() {
+        let profile = Path::new(r"C:\Users\ADMIN");
+        assert_eq!(
+            sanitize_windows_desktop_label("\u{200e}\u{202a}This PC\u{202c}\u{feff}"),
+            "This PC"
+        );
+        assert_eq!(
+            windows_shell_label_id("\u{200e}This PC", Some(profile), Some("ADMIN")),
+            Some("folder:shell:this_pc".to_owned())
+        );
+        assert_eq!(
+            windows_shell_label_id("\u{200e}ADMIN", Some(profile), Some("ADMIN")),
+            Some(r"folder:c:\users\admin".to_owned())
+        );
+        assert_eq!(
+            windows_shell_label_id("admin", Some(profile), Some("someone-else")),
+            Some(r"folder:c:\users\admin".to_owned())
+        );
+        assert_eq!(
+            windows_path_id(Path::new(r"\\?\C:\Users\ADMIN")),
+            r"folder:c:\users\admin"
+        );
+        assert_eq!(
+            windows_shell_label_id("\u{200f}Network", Some(profile), Some("ADMIN")),
+            Some("folder:shell:network".to_owned())
+        );
+        assert_eq!(
+            windows_shell_label_id("Microsoft Word 2010", Some(profile), Some("ADMIN")),
+            None
+        );
+    }
 
     #[test]
     fn usage_score_halves_and_prunes_to_top_64() {

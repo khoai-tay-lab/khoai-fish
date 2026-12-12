@@ -9,7 +9,7 @@ use crate::core::{
 use crate::platform::AppWindowInfo;
 use std::{
     collections::{BTreeMap, HashMap},
-    ffi::{c_void, OsStr, OsString},
+    ffi::{c_void, OsString},
     fs, io,
     mem::{size_of, zeroed},
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -203,29 +203,17 @@ fn public_desktop() -> Option<PathBuf> {
     std::env::var_os("PUBLIC").map(|path| PathBuf::from(path).join("Desktop"))
 }
 
+fn profile_directory() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|path| {
+        let path = PathBuf::from(path);
+        path.canonicalize().unwrap_or(path)
+    })
+}
+
 fn shell_kind(label: &str) -> Option<&'static str> {
-    let profile_name = std::env::var_os("USERPROFILE")
-        .and_then(|path| PathBuf::from(path).file_name().map(OsStr::to_os_string));
-    if [std::env::var_os("USERNAME"), profile_name]
-        .into_iter()
-        .flatten()
-        .any(|name| name.to_string_lossy().eq_ignore_ascii_case(label))
-    {
-        return Some("user_profile");
-    }
-    if ["This PC", "Computer", "My Computer"]
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(label))
-    {
-        return Some("this_pc");
-    }
-    if label.eq_ignore_ascii_case("Network") {
-        return Some("network");
-    }
-    if label.eq_ignore_ascii_case("Recycle Bin") {
-        return Some("recycle_bin");
-    }
-    None
+    let profile = profile_directory();
+    let username = std::env::var("USERNAME").ok();
+    usage::windows_shell_kind(label, profile.as_deref(), username.as_deref())
 }
 
 fn is_shell_folder(label: &str) -> bool {
@@ -237,8 +225,13 @@ fn classified_icon_path(
     label: &str,
     com: Option<&ComSession>,
 ) -> Option<(PathBuf, bool)> {
+    let sanitized = usage::sanitize_windows_desktop_label(label);
+    let label = sanitized.as_str();
     if label.is_empty() || label == "." || label == ".." || label.contains(['/', '\\']) {
         return None;
+    }
+    if is_shell_folder(label) {
+        return Some((shell_container(desktop, label, 0), true));
     }
     let public = public_desktop();
     let visible_extension = Path::new(label)
@@ -275,9 +268,6 @@ fn classified_icon_path(
             });
         }
     }
-    if is_shell_folder(label) {
-        return Some((shell_container(desktop, label, 0), true));
-    }
     for root in roots.into_iter().flatten() {
         for extension in ["lnk", "url"] {
             let shortcut = root.join(format!("{label}.{extension}"));
@@ -299,8 +289,11 @@ fn classified_icon_path(
 }
 
 fn icon_identity(desktop: &Path, label: &str, path: &Path, com: Option<&ComSession>) -> String {
-    if let Some(kind) = shell_kind(label) {
-        return format!("shell:{kind}");
+    let profile = profile_directory();
+    let username = std::env::var("USERNAME").ok();
+    if let Some(id) = usage::windows_shell_label_id(label, profile.as_deref(), username.as_deref())
+    {
+        return id;
     }
     let public = public_desktop();
     for root in [Some(desktop), public.as_deref()].into_iter().flatten() {
@@ -1146,13 +1139,19 @@ fn match_folder(
     paths: &[PathBuf],
     shell_labels: &HashMap<String, PathBuf>,
 ) -> Option<PathBuf> {
+    let title = usage::sanitize_windows_desktop_label(title);
     if title.eq_ignore_ascii_case("desktop") {
         return Some(desktop.to_path_buf());
     }
     let title = title
         .split_once(" - ")
-        .map_or(title, |(folder, _)| folder)
+        .map_or(title.as_str(), |(folder, _)| folder)
         .to_lowercase();
+    if shell_kind(&title) == Some("user_profile") {
+        if let Some(profile) = profile_directory() {
+            return Some(profile);
+        }
+    }
     if let Some(path) = shell_labels.get(&title) {
         return Some(path.clone());
     }
@@ -1532,7 +1531,7 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
                         .iter()
                         .position(|&unit| unit == 0)
                         .unwrap_or(name.len());
-                    String::from_utf16_lossy(&name[..end])
+                    usage::sanitize_windows_desktop_label(&String::from_utf16_lossy(&name[..end]))
                 } else {
                     String::new()
                 };
@@ -1568,4 +1567,49 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
 
 pub fn desktop_icon_positions(desktop: &Path, paths: &[PathBuf]) -> HashMap<PathBuf, (i32, i32)> {
     desktop_icons(desktop, paths).positions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_icons_precede_disk_checks_and_app_shortcuts_are_excluded() {
+        let desktop = std::env::temp_dir().join(format!(
+            "khoai-fish-windows-icons-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(desktop.join("This PC")).unwrap();
+        fs::write(
+            desktop.join("Microsoft Word 2010.lnk"),
+            b"not a folder shortcut",
+        )
+        .unwrap();
+        let this_pc = classified_icon_path(&desktop, "\u{200e}This PC", None).unwrap();
+        assert!(this_pc.1);
+        assert_eq!(
+            icon_identity(&desktop, "\u{200e}This PC", &this_pc.0, None),
+            "folder:shell:this_pc"
+        );
+        if let Some(profile) = profile_directory() {
+            let name = profile.file_name().unwrap().to_string_lossy();
+            fs::create_dir_all(desktop.join(name.as_ref())).unwrap();
+            let icon = classified_icon_path(&desktop, &format!("\u{200e}{name}"), None).unwrap();
+            assert!(icon.1);
+            assert_eq!(
+                icon_identity(&desktop, &name, &icon.0, None),
+                usage::canonical_folder_id(&profile)
+            );
+            assert_eq!(
+                usage::canonical_folder_id(&icon.0),
+                usage::canonical_folder_id(&profile)
+            );
+            let labels = HashMap::from([(name.to_lowercase(), icon.0.clone())]);
+            let explorer = match_folder(&name, &desktop, &[], &labels).unwrap();
+            assert_eq!(explorer, profile);
+        }
+        assert!(classified_icon_path(&desktop, "Microsoft Word 2010", None).is_none());
+        fs::remove_dir_all(desktop).unwrap();
+    }
 }
