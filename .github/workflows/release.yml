@@ -32,7 +32,7 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           fi
 
-  build-release:
+  build-linux:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
@@ -40,16 +40,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
 
-      - name: Install Linux and MinGW build dependencies
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libx11-dev libxrender-dev libxfixes-dev \
             libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libxkbcommon-dev mingw-w64
+            libxcb-xfixes0-dev libxkbcommon-dev
 
       - name: Build Linux binaries
         run: |
@@ -57,11 +55,71 @@ jobs:
           cp target/release/khoai-fish khoai-fish-linux-x86_64
           cp target/release/khoai-fish-ui khoai-fish-ui-linux-x86_64
 
-      - name: Build Windows binaries
+      - uses: actions/upload-artifact@v4
+        with:
+          name: khoai-fish-linux-x86_64
+          path: khoai-fish-linux-x86_64
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: khoai-fish-ui-linux-x86_64
+          path: khoai-fish-ui-linux-x86_64
+          if-no-files-found: error
+
+  build-windows:
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Windows binaries with MSVC
+        run: cargo build --release --bins
+
+      - name: Name release binaries
         run: |
-          cargo build --release --bins --target x86_64-pc-windows-gnu
-          cp target/x86_64-pc-windows-gnu/release/khoai-fish.exe khoai-fish-windows-x86_64.exe
-          cp target/x86_64-pc-windows-gnu/release/khoai-fish-ui.exe khoai-fish-ui-windows-x86_64.exe
+          Copy-Item target/release/khoai-fish.exe khoai-fish-windows-x86_64.exe
+          Copy-Item target/release/khoai-fish-ui.exe khoai-fish-ui-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: khoai-fish-windows-x86_64.exe
+          path: khoai-fish-windows-x86_64.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: khoai-fish-ui-windows-x86_64.exe
+          path: khoai-fish-ui-windows-x86_64.exe
+          if-no-files-found: error
+
+  publish-release:
+    needs: [check-version, build-linux, build-windows]
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: khoai-fish-linux-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: khoai-fish-ui-linux-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: khoai-fish-windows-x86_64.exe
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: khoai-fish-ui-windows-x86_64.exe
+          path: dist
 
       - name: Create GitHub Release and upload artifacts
         uses: softprops/action-gh-release@v2
@@ -69,8 +127,9 @@ jobs:
           tag_name: ${{ needs.check-version.outputs.tag }}
           name: ${{ needs.check-version.outputs.tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            khoai-fish-linux-x86_64
-            khoai-fish-ui-linux-x86_64
-            khoai-fish-windows-x86_64.exe
-            khoai-fish-ui-windows-x86_64.exe
+            dist/khoai-fish-linux-x86_64
+            dist/khoai-fish-ui-linux-x86_64
+            dist/khoai-fish-windows-x86_64.exe
+            dist/khoai-fish-ui-windows-x86_64.exe

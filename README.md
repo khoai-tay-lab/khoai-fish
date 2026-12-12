@@ -1,12 +1,8 @@
 <div align="center">
 
-<pre align="center">
- _  __ _                 _       __ _     _
-| |/ /| |__   ___   __ _(_)     / _(_)___| |__
-| ' / | '_ \ / _ \ / _` | |____| |_| / __| '_ \    ◢◈▶
-| . \ | | | | (_) | (_| | |____|  _| \__ \ | | |
-|_|\_\|_| |_|\___/ \__,_|_|    |_| |_|___/_| |_|
-</pre>
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=transparent&height=120&color=gradient&text=KHOAI%20FISH&fontSize=60&fontAlignY=55" alt="KHOAI FISH" />
+</p>
 
 <p><strong>An ultra-lightweight desktop aquarium overlay and folder ecosystem for Linux and Windows.</strong></p>
 
@@ -149,15 +145,14 @@ cargo test
 cargo build --release --bins
 ```
 
-Outputs are `target/release/khoai-fish` and `target/release/khoai-fish-ui`. Regular unit tests do not open an overlay. To cross-compile Windows binaries from Linux:
+Outputs are `target/release/khoai-fish` and `target/release/khoai-fish-ui`. Regular unit tests do not open an overlay. Build the Windows binaries natively with the MSVC Rust toolchain and Visual Studio C++ Build Tools, as the release workflow does on `windows-latest`:
 
-```sh
-sudo apt-get install -y mingw-w64
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --bins --target x86_64-pc-windows-gnu
+```powershell
+cargo test
+cargo build --release --bins
 ```
 
-Outputs are in `target/x86_64-pc-windows-gnu/release/`. On Windows, `cargo test` and `cargo build --release --bins` require Rust and a working C/C++ build toolchain. A successful Windows build does not imply a working Windows overlay.
+Outputs are `target\release\khoai-fish.exe` and `target\release\khoai-fish-ui.exe`. A successful Windows build does not imply a working Windows overlay.
 
 The ignored pixel-clearing tests require a composited X11 session:
 
