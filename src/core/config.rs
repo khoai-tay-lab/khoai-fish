@@ -131,6 +131,7 @@ pub struct AppConfig {
     pub enable_feeding: bool,
     pub enable_bubbles: bool,
     pub enable_resize_ejection: bool,
+    pub paused: bool,
     pub species: Vec<SpeciesConfig>,
     pub allowed_app_classes: Vec<AllowedAppClass>,
     pub priority_folders: Vec<PathBuf>,
@@ -155,6 +156,7 @@ impl Default for AppConfig {
             enable_feeding: true,
             enable_bubbles: true,
             enable_resize_ejection: true,
+            paused: false,
             species,
             allowed_app_classes: Vec::new(),
             priority_folders: Vec::new(),
@@ -295,12 +297,12 @@ pub fn save_atomic(path: &Path, config: &AppConfig) -> ConfigResult<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
 #[cfg(target_os = "windows")]
-fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     const REPLACE_EXISTING: u32 = 1;
     const WRITE_THROUGH: u32 = 8;
@@ -328,6 +330,7 @@ mod tests {
         restored.validate().unwrap();
         assert_eq!(restored.language, "vi");
         assert!(restored.autostart);
+        assert!(!restored.paused);
         assert_eq!(
             restored
                 .species
@@ -340,6 +343,14 @@ mod tests {
         assert_eq!(runtime.total_fish, 75);
         assert_eq!(species.len(), counts.len());
         assert_eq!(species[0].sprite, "◢≈•❯");
+    }
+
+    #[test]
+    fn older_config_without_pause_field_loads_unpaused() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("paused");
+        let config: AppConfig = serde_json::from_value(value).unwrap();
+        assert!(!config.paused);
     }
 
     #[test]

@@ -56,7 +56,7 @@ Install the executable into `~/.local/bin` with one command:
 mkdir -p "$HOME/.local/bin" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64 -o "$HOME/.local/bin/khoai-fish" && chmod +x "$HOME/.local/bin/khoai-fish"
 ```
 
-Run `~/.local/bin/khoai-fish` to open the configurator. **Start with session** is enabled by default for new configurations. Confirm **Save & Apply** to write `~/.config/autostart/khoai-fish.desktop` and start the aquarium in daemon mode. For a foreground daemon run, use `~/.local/bin/khoai-fish --daemon`. Add `~/.local/bin` to `PATH` if desired.
+Run `~/.local/bin/khoai-fish` to open the configurator. **Start with session** is enabled by default for new configurations. Confirm **Save & Apply (Reset)** to write `~/.config/autostart/khoai-fish.desktop` and start the aquarium in daemon mode. For a foreground daemon run, use `~/.local/bin/khoai-fish --daemon`. Add `~/.local/bin` to `PATH` if desired.
 
 A **full X11/Xorg session** is required, with X11 SHAPE, XInput2, an EWMH window manager, an existing Desktop directory, and a compositor for ARGB transparency. Wayland and XWayland sessions are rejected: X11 cannot enumerate native Wayland windows to clip the overlay safely. Changing `DISPLAY` or running only this app through XWayland does not solve that limit.
 
@@ -66,7 +66,7 @@ Run the install command again to replace the executable with the latest release.
 
 ### Windows
 
-Download `khoai-fish-windows-x86_64.exe` and rename it to `khoai-fish.exe`. Double-click it to open the configuration window; its **EN / VI** switch changes language immediately. Confirm **Save & Apply** to write the Windows configuration file. **Start with session** creates or removes `khoai-fish.bat` in the Windows Startup folder, which launches the same executable with `--daemon`.
+Download `khoai-fish-windows-x86_64.exe` and rename it to `khoai-fish.exe`. Double-click it to open the configuration window; its **EN / VI** switch changes language immediately. Confirm **Save & Apply (Reset)** to write the Windows configuration file. **Start with session** creates or removes `khoai-fish.bat` in the Windows Startup folder, which launches the same executable with `--daemon`.
 
 The Windows aquarium renderer, Explorer window tracker, and file watcher are not implemented. Daemon mode exits with an error instead of displaying fish, even when Startup is enabled. To update the app, replace the downloaded file. The UI update button opens the release page; `--update` does not perform an update.
 
@@ -81,9 +81,9 @@ The single `khoai-fish` executable opens the GUI by default and runs the aquariu
 | Aquarium & Species | Swimming preview; name, count, size, speed, archetype, active hours, head/body/tail glyphs, and RGBA colors. |
 | Apps & Folders | Detected and custom window classes, `FullWindow` or `TitlebarOnly` mode, and priority folders selected with a native dialog. |
 | Effects | FPS, idle delay, feeding, bubbles, resize ejection, cursor radius, and dive probability. |
-| System & Update | Desktop path, session autostart, live daemon status, Start/Stop Aquarium, and a link to the latest release. |
+| System & Update | Desktop path, session autostart, live Running/Paused/Stopped status, Save Config, Pause/Resume, Start/Stop Aquarium, and a link to the latest release. |
 
-**VI / EN** switches the app language immediately. **Save & Apply** opens a bilingual confirmation dialog. Confirming validates and atomically replaces the shared JSON file, stops the running daemon, removes its persisted fish state, and starts a fresh daemon. Canceling leaves both files unchanged. Direct JSON edits still hot-reload in the Linux daemon through `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
+**VI / EN** switches the app language immediately. **Save Config** atomically writes JSON and hot-reloads the daemon without clearing fish state. **Pause/Resume** hides and freezes the aquarium or resumes it through the persisted `paused` setting. **Stop/Start Aquarium** saves configuration, then stops the daemon while preserving state or starts it again. **Save & Apply (Reset)** opens a bilingual confirmation dialog; confirming clears the persisted fish state and spawns a fresh population, while canceling leaves both files unchanged. Direct JSON edits still hot-reload in the Linux daemon through `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
 
 ### Direct JSON editing
 
@@ -94,7 +94,7 @@ The file is created with 12 default species and settings on first launch:
 | Linux | `~/.config/khoai-fish/config.json` |
 | Windows | `%APPDATA%\khoai-fish\config.json` |
 
-Edit and save this file directly to hot-reload a running **Linux** aquarium. Invalid reloads are reported to stderr and leave the current aquarium running. Top-level fields include `language` (`vi` or `en`), `fps`, `idle_sleep_secs`, `enable_feeding`, `enable_bubbles`, `enable_resize_ejection`, `species`, `allowed_app_classes`, `priority_folders`, `autostart`, `desktop_path`, `cursor_flee_radius`, and `base_dive_probability`.
+Edit and save this file directly to hot-reload a running **Linux** aquarium. Invalid reloads are reported to stderr and leave the current aquarium running. Top-level fields include `language` (`vi` or `en`), `fps`, `idle_sleep_secs`, `paused` (default `false`), `enable_feeding`, `enable_bubbles`, `enable_resize_ejection`, `species`, `allowed_app_classes`, `priority_folders`, `autostart`, `desktop_path`, `cursor_flee_radius`, and `base_dive_probability`.
 
 Each species sets `name`, `count`, `archetype`, `scale`, `speed`, an `active_hours` pair, head/body/tail glyph strings, and RGBA head/body/tail/accent colors. Hours use local time: start inclusive, end exclusive, equal hours active all day, and overnight ranges supported. Scale is 0.5–2.0; speed is multiplied by 25 for screen pixels per second. The combined sprite is limited to 12 characters. Optional `extra_rows` and `flare_sprite` preserve legacy sprite detail. At least one species must use an archetype other than `PatrolPredator`. `allowed_app_classes` selects `FullWindow` or `TitlebarOnly` by class; `priority_folders` adds weighted destinations beside detected bookmarks and starred folders.
 
@@ -189,7 +189,7 @@ Folder pools use normal windows from Thunar, Nautilus (`org.gnome.Nautilus` incl
 - Fish in closed files or folders become dormant. Opening a folder wakes residents inside its pane; closing or minimizing makes them dormant unless another visible window shows the same folder. Closed-folder residents ascend one level at a time and reappear at a parent portal.
 - A file-open notification or unique active-window file-title match evacuates residents exactly one level with a burst velocity. If the parent is closed, they stay dormant. Fish never modify the files they inhabit.
 - Overlapping open tanks transfer fish to the closest containing window center. Dragging moves residents, and ownership persists when tanks split. Flocking and food seeking span connected window chains; the Desktop does not connect otherwise separate windows.
-- Population IDs and container membership are saved at `~/.local/state/khoai-fish/state.json` on Linux. Positions are not written each frame. The daemon saves changed membership and saves on shutdown.
+- Population IDs, container membership, and positions are saved at `~/.local/state/khoai-fish/state.json` on Linux. Positions are not written each frame. The daemon saves changed membership during a session and flushes positions on graceful shutdown. Saved positions are restored when they still fit the current desktop or window bounds.
 
 `notify` watches directories through depth three and detects children through depth four; registrations follow new and renamed directories. A separate nonblocking inotify subscription detects `IN_OPEN` because `notify` 6 does not subscribe to it. Indexers and other processes can trigger evacuation; the event does not prove a human opened the file.
 

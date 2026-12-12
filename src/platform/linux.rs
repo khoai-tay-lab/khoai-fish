@@ -539,6 +539,7 @@ pub struct LinuxOverlay {
     gc: u32,
     transfer_gc: u32,
     debug_windows: bool,
+    paused: bool,
     debug_lines: RefCell<HashMap<u32, String>>,
     debug_stack: Option<String>,
     debug_portals: Option<String>,
@@ -880,6 +881,7 @@ impl LinuxOverlay {
             gc,
             transfer_gc,
             debug_windows: false,
+            paused: false,
             debug_lines: RefCell::new(HashMap::new()),
             debug_stack: None,
             debug_portals: None,
@@ -1848,6 +1850,21 @@ impl OverlayRenderer for LinuxOverlay {
     }
 }
 impl LinuxOverlay {
+    pub fn set_paused(&mut self, paused: bool) -> Result<()> {
+        if self.paused == paused {
+            return Ok(());
+        }
+        if paused {
+            self.conn.unmap_window(self.window)?.check()?;
+        } else {
+            self.conn.map_window(self.window)?.check()?;
+            self.window_dirty = true;
+        }
+        self.conn.flush()?;
+        self.paused = paused;
+        Ok(())
+    }
+
     pub fn windows_due(&self) -> bool {
         self.window_dirty
             || self

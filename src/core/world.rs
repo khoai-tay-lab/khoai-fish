@@ -45,6 +45,10 @@ struct FishResidence {
     species_id: usize,
     current_container: PathBuf,
     depth: u32,
+    #[serde(default)]
+    screen_x: Option<f32>,
+    #[serde(default)]
+    screen_y: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -709,6 +713,10 @@ impl World {
             .map(|saved| saved.current_container.clone())
             .collect();
         for (fish, saved) in self.fish.iter_mut().zip(state.fish) {
+            let saved_position = saved
+                .screen_x
+                .zip(saved.screen_y)
+                .filter(|(x, y)| x.is_finite() && y.is_finite());
             let valid = saved.current_container == root || saved.current_container.exists();
             let target = if valid {
                 saved.current_container
@@ -730,12 +738,16 @@ impl World {
             if target == root {
                 fish.owner_window_id = 0;
                 fish.dormant = false;
-                (fish.screen_x, fish.screen_y) = random_desktop_point(
-                    desktop_regions,
-                    desktop_bounds,
-                    desktop_portals,
-                    &mut rng,
-                );
+                (fish.screen_x, fish.screen_y) = saved_position
+                    .filter(|(x, y)| desktop_bounds.contains(*x, *y))
+                    .unwrap_or_else(|| {
+                        random_desktop_point(
+                            desktop_regions,
+                            desktop_bounds,
+                            desktop_portals,
+                            &mut rng,
+                        )
+                    });
             } else if let Some(pool) = self.pools.iter().rev().find(|pool| {
                 pool.target_path == target
                     && !pool.is_minimized
@@ -746,12 +758,22 @@ impl World {
             }) {
                 fish.owner_window_id = pool.window_id;
                 fish.dormant = false;
-                (fish.screen_x, fish.screen_y) = random_point_in_rect(pool.bounds, 12, &mut rng);
+                (fish.screen_x, fish.screen_y) = saved_position
+                    .filter(|(x, y)| pool.bounds.contains(*x, *y))
+                    .unwrap_or_else(|| random_point_in_rect(pool.bounds, 12, &mut rng));
             } else {
                 fish.owner_window_id = u64::MAX;
                 fish.dormant = true;
-                (fish.screen_x, fish.screen_y) = random_point_in_rect(desktop_bounds, 12, &mut rng);
-                self.offscreen.entry(target).or_default().unseen_duration = OFFSCREEN_TIMEOUT;
+                let valid_position =
+                    saved_position.filter(|(x, y)| desktop_bounds.contains(*x, *y));
+                (fish.screen_x, fish.screen_y) = valid_position
+                    .unwrap_or_else(|| random_point_in_rect(desktop_bounds, 12, &mut rng));
+                self.offscreen.entry(target).or_default().unseen_duration =
+                    if valid_position.is_some() {
+                        0.
+                    } else {
+                        OFFSCREEN_TIMEOUT
+                    };
             }
             let speed = self
                 .species
@@ -778,6 +800,11 @@ impl World {
         {
             return Ok(false);
         }
+        self.save_state(path)?;
+        Ok(true)
+    }
+
+    pub fn save_state(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let state = PopulationState {
             fish: self
                 .fish
@@ -787,6 +814,8 @@ impl World {
                     species_id: fish.species_id,
                     current_container: fish.current_container.clone(),
                     depth: fish.depth,
+                    screen_x: fish.screen_x.is_finite().then_some(fish.screen_x),
+                    screen_y: fish.screen_y.is_finite().then_some(fish.screen_y),
                 })
                 .collect(),
         };
@@ -799,13 +828,13 @@ impl World {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
+        super::config::replace(&temporary, path)?;
         self.saved_containers = state
             .fish
             .into_iter()
             .map(|fish| fish.current_container)
             .collect();
-        Ok(true)
+        Ok(())
     }
     pub fn set_desktop_work_rect(&mut self, rect: Rect) {
         let screen = self.pools[0].bounds;
@@ -1017,7 +1046,10 @@ impl World {
                         }
                     }
                 } else {
-                    physics::place_inside(f, new.bounds);
+                    if f.owner_window_id != u64::MAX || !new.bounds.contains(f.screen_x, f.screen_y)
+                    {
+                        physics::place_inside(f, new.bounds);
+                    }
                     f.transition_cooldown = 2.;
                     f.last_portal = None;
                     f.target_food_id = None;
@@ -2145,6 +2177,8 @@ mod tests {
             &desktop,
             None,
         );
+        original.fish[0].screen_x = 150.0;
+        original.fish[0].screen_y = 100.0;
         assert!(original.save_state_if_changed(&state_path).unwrap());
         assert!(!original.save_state_if_changed(&state_path).unwrap());
         assert!(!state_path.with_extension("json.tmp").exists());
@@ -2154,7 +2188,7 @@ mod tests {
             saved["fish"][0]["current_container"],
             folder.to_str().unwrap()
         );
-        assert!(saved["fish"][0].get("screen_x").is_none());
+        assert!(saved["fish"][0]["screen_x"].is_number());
         let mut restored = make_world();
         assert!(restored.restore_state(&state_path).unwrap());
         assert_eq!(restored.fish[0].current_container, folder);
@@ -2178,12 +2212,22 @@ mod tests {
         assert!(window
             .bounds
             .contains(restored.fish[0].screen_x, restored.fish[0].screen_y));
+        assert_eq!(restored.fish[0].screen_x, 150.0);
+        assert_eq!(restored.fish[0].screen_y, 100.0);
         fs::remove_dir_all(&folder).unwrap();
         let mut missing = make_world();
         assert!(missing.restore_state(&state_path).unwrap());
         assert_eq!(missing.fish[0].current_container, desktop);
         assert_eq!(missing.fish[0].depth, 0);
         assert!(missing.save_state_if_changed(&state_path).unwrap());
+        let mut positioned = make_world();
+        positioned.fish[0].screen_x = 250.0;
+        positioned.fish[0].screen_y = 180.0;
+        positioned.save_state(&state_path).unwrap();
+        let mut resumed = make_world();
+        assert!(resumed.restore_state(&state_path).unwrap());
+        assert_eq!(resumed.fish[0].screen_x, 250.0);
+        assert_eq!(resumed.fish[0].screen_y, 180.0);
         fs::remove_dir_all(base).unwrap();
     }
     #[test]

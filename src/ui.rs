@@ -75,6 +75,10 @@ enum Key {
     Stopped,
     StartAquarium,
     StopAquarium,
+    SaveConfig,
+    Paused,
+    Pause,
+    Resume,
 }
 
 const TEXT: &[(&str, &str)] = &[
@@ -119,7 +123,7 @@ const TEXT: &[(&str, &str)] = &[
     ("Eject fish on resize", "Đẩy cá ra khi đổi cỡ"),
     ("Start with session", "Khởi động cùng phiên"),
     ("Check for updates", "Kiểm tra cập nhật"),
-    ("Save & Apply", "Lưu & Áp dụng"),
+    ("Save & Apply (Reset)", "Lưu & Áp dụng (Đặt lại)"),
     ("Saved to", "Đã lưu vào"),
     ("Error", "Lỗi"),
     ("Language", "Ngôn ngữ"),
@@ -151,6 +155,10 @@ const TEXT: &[(&str, &str)] = &[
     ("Stopped", "Đã dừng"),
     ("Start Aquarium", "Khởi chạy bể cá"),
     ("Stop Aquarium", "Dừng bể cá"),
+    ("Save Config", "Lưu cấu hình"),
+    ("Paused", "Tạm dừng"),
+    ("Pause", "Tạm dừng"),
+    ("Resume", "Tiếp tục"),
 ];
 
 struct I18n<'a>(&'a str);
@@ -387,6 +395,13 @@ fn draw_fish_preview(ui: &egui::Ui, rect: egui::Rect, species: &config::SpeciesC
     ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
+enum Status {
+    Saved,
+    State(Key),
+    Error(String),
+    SavedWithError(String),
+}
+
 struct FishUi {
     config: AppConfig,
     path: PathBuf,
@@ -394,8 +409,7 @@ struct FishUi {
     selected: usize,
     custom_class: String,
     detected_classes: Vec<String>,
-    status: String,
-    status_error: bool,
+    status: Option<Status>,
     confirm_apply: bool,
 }
 
@@ -411,8 +425,7 @@ impl FishUi {
             selected: 0,
             custom_class: String::new(),
             detected_classes: detect_window_classes(),
-            status: String::new(),
-            status_error: false,
+            status: None,
             confirm_apply: false,
         })
     }
@@ -664,39 +677,63 @@ impl FishUi {
         });
         ui.checkbox(&mut self.config.autostart, t.tr(Key::Autostart));
         let running = daemon::running_pid();
+        let paused = config::load_or_create(&self.path).map(|config| config.paused);
+        let is_running = matches!(running.as_ref(), Ok(Some(_)));
+        let is_paused = paused.as_ref().copied().unwrap_or(self.config.paused);
         ui.horizontal(|ui| {
-            let label = match running.as_ref() {
-                Ok(Some(_)) => t.tr(Key::Running),
-                _ => t.tr(Key::Stopped),
+            let label = if !is_running {
+                t.tr(Key::Stopped)
+            } else if is_paused {
+                t.tr(Key::Paused)
+            } else {
+                t.tr(Key::Running)
             };
             ui.label(label);
-            let button = if matches!(running.as_ref(), Ok(Some(_))) {
+            if ui.button(t.tr(Key::SaveConfig)).clicked() {
+                if let Err(error) = self.save_config() {
+                    self.set_error(error);
+                }
+            }
+            let pause_key = if is_paused { Key::Resume } else { Key::Pause };
+            if ui
+                .add_enabled(is_running, egui::Button::new(t.tr(pause_key)))
+                .clicked()
+            {
+                if let Err(error) = self.toggle_pause() {
+                    self.set_error(error);
+                }
+            }
+            let button = if is_running {
                 Key::StopAquarium
             } else {
                 Key::StartAquarium
             };
             if ui.button(t.tr(button)).clicked() {
-                let result = if matches!(running.as_ref(), Ok(Some(_))) {
-                    daemon::stop()
-                } else {
-                    daemon::start()
-                };
-                match result {
+                match self.save_config().and_then(|_| {
+                    if is_running {
+                        daemon::stop()?;
+                    } else {
+                        daemon::start()?;
+                    }
+                    Ok(())
+                }) {
                     Ok(()) => {
-                        self.status = I18n(&self.config.language)
-                            .tr(if matches!(running.as_ref(), Ok(Some(_))) {
-                                Key::Stopped
-                            } else {
-                                Key::Running
-                            })
-                            .to_owned();
-                        self.status_error = false;
+                        self.status = Some(Status::State(if is_running {
+                            Key::Stopped
+                        } else if self.config.paused {
+                            Key::Paused
+                        } else {
+                            Key::Running
+                        }));
                     }
                     Err(error) => self.set_error(error),
                 }
             }
         });
         if let Err(error) = running {
+            ui.label(format!("{}: {error}", t.tr(Key::Error)));
+        }
+        if let Err(error) = paused {
             ui.label(format!("{}: {error}", t.tr(Key::Error)));
         }
         if ui
@@ -711,30 +748,49 @@ impl FishUi {
     }
 
     fn set_error(&mut self, error: impl std::fmt::Display) {
-        self.status = format!("{}: {error}", I18n(&self.config.language).tr(Key::Error));
-        self.status_error = true;
+        self.status = Some(Status::Error(error.to_string()));
+    }
+
+    fn save_config(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Ok(persisted) = config::load_or_create(&self.path) {
+            self.config.paused = persisted.paused;
+        }
+        config::save_atomic(&self.path, &self.config)?;
+        self.status = Some(Status::Saved);
+        Ok(())
+    }
+
+    fn toggle_pause(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let mut persisted = config::load_or_create(&self.path)?;
+        persisted.paused = !persisted.paused;
+        config::save_atomic(&self.path, &persisted)?;
+        self.config.paused = persisted.paused;
+        self.status = Some(Status::State(if persisted.paused {
+            Key::Paused
+        } else {
+            Key::Running
+        }));
+        Ok(())
     }
 
     fn apply_confirmed(&mut self) {
-        if let Err(error) = config::save_atomic(&self.path, &self.config) {
+        let mut reset = self.config.clone();
+        reset.paused = false;
+        if let Err(error) = config::save_atomic(&self.path, &reset) {
             self.set_error(error);
             return;
         }
-        self.status = format!(
-            "{} {}",
-            I18n(&self.config.language).tr(Key::Saved),
-            self.path.display()
-        );
-        self.status_error = false;
+        self.config.paused = false;
+        self.status = Some(Status::Saved);
         if let Err(error) = daemon::stop() {
-            self.set_error(format!("{}; {error}", self.status));
+            self.status = Some(Status::SavedWithError(error.to_string()));
             return;
         }
         match daemon::state_path().and_then(|path| std::fs::remove_file(path)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                self.set_error(format!("{}; {error}", self.status));
+                self.status = Some(Status::SavedWithError(error.to_string()));
                 return;
             }
         }
@@ -743,13 +799,18 @@ impl FishUi {
         if autostart_error.is_some() || start_error.is_some() {
             let mut errors = Vec::new();
             if let Some(error) = autostart_error {
-                errors.push(format!("autostart: {error}"));
+                errors.push(format!(
+                    "{}: {error}",
+                    I18n(&self.config.language).tr(Key::Autostart)
+                ));
             }
             if let Some(error) = start_error {
-                errors.push(format!("aquarium: {error}"));
+                errors.push(format!(
+                    "{}: {error}",
+                    I18n(&self.config.language).tr(Key::StartAquarium)
+                ));
             }
-            self.status = format!("{}; {}", self.status, errors.join("; "));
-            self.status_error = true;
+            self.status = Some(Status::SavedWithError(errors.join("; ")));
         }
     }
 }
@@ -818,33 +879,44 @@ impl eframe::App for FishUi {
                 {
                     self.confirm_apply = true;
                 }
-                if self.status.is_empty() {
-                    ui.label(I18n(&self.config.language).tr(Key::Unsaved));
-                } else {
-                    let (background, foreground) = if self.status_error {
-                        (
-                            egui::Color32::from_rgb(80, 33, 37),
-                            egui::Color32::LIGHT_RED,
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(27, 70, 51),
-                            egui::Color32::LIGHT_GREEN,
-                        )
+                if let Some(status) = &self.status {
+                    let t = I18n(&self.config.language);
+                    let message = match status {
+                        Status::Saved => format!("{} {}", t.tr(Key::Saved), self.path.display()),
+                        Status::State(key) => t.tr(*key).to_owned(),
+                        Status::Error(error) => format!("{}: {error}", t.tr(Key::Error)),
+                        Status::SavedWithError(error) => format!(
+                            "{} {}; {}: {error}",
+                            t.tr(Key::Saved),
+                            self.path.display(),
+                            t.tr(Key::Error)
+                        ),
                     };
+                    let (background, foreground) =
+                        if matches!(status, Status::Error(_) | Status::SavedWithError(_)) {
+                            (
+                                egui::Color32::from_rgb(80, 33, 37),
+                                egui::Color32::LIGHT_RED,
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(27, 70, 51),
+                                egui::Color32::LIGHT_GREEN,
+                            )
+                        };
                     egui::Frame::default()
                         .fill(background)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .corner_radius(4)
                         .show(ui, |ui| {
                             ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&self.status).color(foreground),
-                                )
-                                .wrap(),
+                                egui::Label::new(egui::RichText::new(&message).color(foreground))
+                                    .wrap(),
                             )
-                            .on_hover_text(&self.status);
+                            .on_hover_text(&message);
                         });
+                } else {
+                    ui.label(I18n(&self.config.language).tr(Key::Unsaved));
                 }
             });
         });
@@ -1049,7 +1121,7 @@ mod tests {
     use super::*;
     #[test]
     fn both_languages_have_every_translation() {
-        assert_eq!(TEXT.len(), Key::StopAquarium as usize + 1);
+        assert_eq!(TEXT.len(), Key::Resume as usize + 1);
         for index in 0..TEXT.len() {
             assert!(!TEXT[index].0.trim().is_empty(), "English key {index}");
             assert!(!TEXT[index].1.trim().is_empty(), "Vietnamese key {index}");

@@ -80,6 +80,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     let mut overlay = LinuxOverlay::new()?;
     overlay.set_debug_windows(debug_windows);
     overlay.set_allowed_app_classes(&app_config.allowed_app_classes);
+    overlay.set_paused(app_config.paused)?;
     let mut world =
         World::new_with_counts(config, species, &counts, desktop.clone(), overlay.bounds())?;
     world.enable_feeding = app_config.enable_feeding;
@@ -120,8 +121,10 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     world.set_containers(scan_containers()?);
     world.restore_state(&state_path)?;
     let (config_tx, config_rx) = mpsc::channel();
+    let config_thread = std::thread::current();
     let mut config_watcher = notify::recommended_watcher(move |event| {
         let _ = config_tx.send(event);
+        config_thread.unpark();
     })?;
     config_watcher.watch(
         config_path.parent().ok_or("Invalid config path")?,
@@ -154,6 +157,8 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             match config::load_or_create(&config_path) {
                 Ok(next) => {
                     if next.desktop_path != app_config.desktop_path {
+                        overlay.set_paused(next.paused)?;
+                        app_config.paused = next.paused;
                         eprintln!("khoai-fish: desktop path changes require a restart");
                     } else {
                         let (runtime, species, counts) = next.runtime();
@@ -195,6 +200,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                                 world.set_preferred_folders(&bookmarks, &preferred.starred);
                                 world.set_containers(scan_containers()?);
                                 overlay.set_allowed_app_classes(&next.allowed_app_classes);
+                                overlay.set_paused(next.paused)?;
                                 active_frame = Duration::from_secs_f64(1. / next.fps as f64);
                                 app_config = next;
                             }
@@ -207,6 +213,13 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         }
         let elapsed = start.duration_since(previous).as_secs_f32();
         previous = start;
+        if app_config.paused {
+            if overlay.input()?.quit {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(50));
+            continue;
+        }
         world.advance_feeding(elapsed);
         let input = overlay.input()?;
         if input.quit {
@@ -281,10 +294,10 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             idle_frame
         };
         if let Some(remaining) = frame.checked_sub(start.elapsed()) {
-            std::thread::sleep(remaining);
+            std::thread::park_timeout(remaining);
         }
     }
-    world.save_state_if_changed(&state_path)?;
+    world.save_state(&state_path)?;
     Ok(())
 }
 #[cfg(target_os = "windows")]
