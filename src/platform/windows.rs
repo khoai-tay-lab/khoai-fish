@@ -17,7 +17,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         mpsc::{self, Receiver},
-        Arc,
+        Arc, Mutex,
     },
     time::Instant,
 };
@@ -50,6 +50,23 @@ use windows_sys::Win32::{
 
 pub const OVERLAY_CLASS: &str = "KhoaiFishOverlay";
 const MASK_SIZE: i32 = 96;
+
+struct ShutdownState {
+    path: PathBuf,
+    bytes: Mutex<Vec<u8>>,
+}
+
+unsafe fn flush_shutdown_state(hwnd: HWND) {
+    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ShutdownState;
+    if !pointer.is_null() {
+        let state = &*pointer;
+        if let Ok(bytes) = state.bytes.lock() {
+            if let Err(error) = World::write_state_bytes_atomic(&state.path, &bytes) {
+                eprintln!("khoai-fish: state save failed: {error}");
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct DesktopIcons {
@@ -326,7 +343,23 @@ unsafe extern "system" fn window_proc(
 ) -> isize {
     match message {
         WM_NCHITTEST => HTTRANSPARENT as isize,
-        WM_CLOSE | WM_DESTROY => {
+        WM_QUERYENDSESSION => {
+            flush_shutdown_state(hwnd);
+            1
+        }
+        WM_ENDSESSION => {
+            flush_shutdown_state(hwnd);
+            if wparam != 0 {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            flush_shutdown_state(hwnd);
+            PostQuitMessage(0);
+            0
+        }
+        WM_DESTROY => {
             PostQuitMessage(0);
             0
         }
@@ -424,6 +457,7 @@ pub struct WindowsOverlay {
     shell_labels: HashMap<String, PathBuf>,
     stacking: Vec<ScreenWindow>,
     debug_windows: bool,
+    shutdown_state: Option<Box<ShutdownState>>,
 }
 
 impl WindowsOverlay {
@@ -485,7 +519,31 @@ impl WindowsOverlay {
                 shell_labels: HashMap::new(),
                 stacking: Vec::new(),
                 debug_windows: false,
+                shutdown_state: None,
             })
+        }
+    }
+
+    pub fn install_shutdown_state(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        let state = Box::new(ShutdownState {
+            path,
+            bytes: Mutex::new(bytes),
+        });
+        unsafe {
+            SetWindowLongPtrW(
+                self.hwnd,
+                GWLP_USERDATA,
+                (&*state as *const ShutdownState) as isize,
+            );
+        }
+        self.shutdown_state = Some(state);
+    }
+
+    pub fn update_shutdown_state(&self, bytes: Vec<u8>) {
+        if let Some(state) = &self.shutdown_state {
+            if let Ok(mut latest) = state.bytes.lock() {
+                *latest = bytes;
+            }
         }
     }
 
@@ -926,6 +984,7 @@ impl OverlayRenderer for WindowsOverlay {
 impl Drop for WindowsOverlay {
     fn drop(&mut self) {
         unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             for font in self.fonts.values() {
                 DeleteObject(*font);
             }

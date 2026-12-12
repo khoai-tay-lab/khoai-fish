@@ -433,6 +433,11 @@ impl FishUi {
     fn new(ctx: &egui::Context) -> Result<Self, Box<dyn std::error::Error>> {
         install_font(ctx);
         let path = config::config_path()?;
+        #[cfg(target_os = "windows")]
+        {
+            std::fs::create_dir_all(path.parent().ok_or("Invalid config path")?)?;
+            std::fs::create_dir_all(daemon::state_dir()?)?;
+        }
         let config = config::load_or_create(&path)?;
         let status = match config::take_notice(&path) {
             Ok(Some(ConfigNotice::Migrated)) => Some(Status::Migrated),
@@ -1065,6 +1070,12 @@ fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     remove_if_present(&startup.join("khoai-fish.cmd"))?;
     if enabled {
         std::fs::create_dir_all(&startup)?;
+        std::fs::create_dir_all(
+            config::config_path()?
+                .parent()
+                .ok_or("Invalid config path")?,
+        )?;
+        std::fs::create_dir_all(daemon::state_dir()?)?;
         let daemon = std::env::current_exe()?.canonicalize()?;
         std::fs::write(
             script,

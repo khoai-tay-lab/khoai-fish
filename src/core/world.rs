@@ -603,6 +603,7 @@ pub struct World {
     desktop_unseen_duration: f32,
     desktop_work_rect: Rect,
     saved_containers: Vec<PathBuf>,
+    saved_positions: Vec<(f32, f32)>,
 }
 impl World {
     pub fn new(
@@ -784,6 +785,7 @@ impl World {
             desktop_unseen_duration: 0.,
             desktop_work_rect: bounds,
             saved_containers: Vec::new(),
+            saved_positions: Vec::new(),
         })
     }
     pub fn restore_state(&mut self, path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
@@ -821,26 +823,27 @@ impl World {
             .iter()
             .map(|saved| saved.current_container.clone())
             .collect();
+        self.saved_positions = state
+            .fish
+            .iter()
+            .map(|saved| {
+                (
+                    saved.screen_x.unwrap_or(f32::NAN),
+                    saved.screen_y.unwrap_or(f32::NAN),
+                )
+            })
+            .collect();
         for (fish, saved) in self.fish.iter_mut().zip(state.fish) {
             let saved_position = saved
                 .screen_x
                 .zip(saved.screen_y)
                 .filter(|(x, y)| x.is_finite() && y.is_finite());
-            #[cfg(target_os = "windows")]
-            let excluded_shortcut = saved.current_container.parent() == Some(root.as_path())
-                && saved
-                    .current_container
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        extension.eq_ignore_ascii_case("lnk")
-                            || extension.eq_ignore_ascii_case("url")
-                    })
-                && !self.containers.contains(&saved.current_container);
-            #[cfg(not(target_os = "windows"))]
-            let excluded_shortcut = false;
             let valid = saved.current_container == root
-                || (saved.current_container.exists() && !excluded_shortcut);
+                || self.containers.contains(&saved.current_container)
+                || self
+                    .pools
+                    .iter()
+                    .any(|pool| pool.target_path == saved.current_container);
             let target = if valid {
                 saved.current_container
             } else {
@@ -921,6 +924,12 @@ impl World {
                 .iter()
                 .zip(&self.fish)
                 .all(|(saved, fish)| saved == &fish.current_container)
+            && self.saved_positions.len() == self.fish.len()
+            && self
+                .saved_positions
+                .iter()
+                .zip(&self.fish)
+                .all(|(saved, fish)| *saved == (fish.screen_x, fish.screen_y))
             && !self.usage_dirty
         {
             return Ok(false);
@@ -931,7 +940,25 @@ impl World {
 
     pub fn save_state(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.usage_scores.prune(now_epoch());
-        let state = PopulationState {
+        let state = self.population_state();
+        let bytes = serde_json::to_vec(&state)?;
+        Self::write_state_bytes_atomic(path, &bytes)?;
+        self.saved_containers = state
+            .fish
+            .iter()
+            .map(|fish| fish.current_container.clone())
+            .collect();
+        self.saved_positions = self
+            .fish
+            .iter()
+            .map(|fish| (fish.screen_x, fish.screen_y))
+            .collect();
+        self.usage_dirty = false;
+        Ok(())
+    }
+
+    fn population_state(&self) -> PopulationState {
+        PopulationState {
             fish: self
                 .fish
                 .iter()
@@ -946,23 +973,23 @@ impl World {
                 .collect(),
             usage_scores: self.usage_scores.clone(),
             last_visited_unix_secs: self.last_visited_unix_secs.clone(),
-        };
-        let bytes = serde_json::to_vec(&state)?;
+        }
+    }
+
+    pub fn state_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&self.population_state())
+    }
+
+    pub fn write_state_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let temporary = path.with_extension("json.tmp");
         let mut file = fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         super::config::replace(&temporary, path)?;
-        self.saved_containers = state
-            .fish
-            .into_iter()
-            .map(|fish| fish.current_container)
-            .collect();
-        self.usage_dirty = false;
         Ok(())
     }
     pub fn set_desktop_work_rect(&mut self, rect: Rect) {
@@ -2619,6 +2646,11 @@ mod tests {
         original.fish[0].screen_y = 100.0;
         assert!(original.save_state_if_changed(&state_path).unwrap());
         assert!(!original.save_state_if_changed(&state_path).unwrap());
+        original.fish[0].screen_x += 1.0;
+        assert!(original.save_state_if_changed(&state_path).unwrap());
+        assert!(!original.save_state_if_changed(&state_path).unwrap());
+        original.fish[0].screen_x = 150.0;
+        assert!(original.save_state_if_changed(&state_path).unwrap());
         original.record_app_usage("Code", usage::unix_time());
         assert!(original.save_state_if_changed(&state_path).unwrap());
         assert!(!state_path.with_extension("json.tmp").exists());
@@ -2631,7 +2663,11 @@ mod tests {
         assert!(saved["fish"][0]["screen_x"].is_number());
         assert!(saved["usage_scores"]["entries"]["app:code"]["score"].is_number());
         assert!(saved["last_visited_unix_secs"]["app:code"].is_u64());
+        let mut unscanned = make_world();
+        assert!(unscanned.restore_state(&state_path).unwrap());
+        assert_eq!(unscanned.fish[0].current_container, desktop);
         let mut restored = make_world();
+        restored.set_containers(vec![folder.clone()]);
         assert!(restored.restore_state(&state_path).unwrap());
         assert!(restored.usage_scores.score("app:code", usage::unix_time()) > 0.0);
         assert!(restored.last_visited_unix_secs.contains_key("app:code"));
@@ -2673,6 +2709,47 @@ mod tests {
         assert_eq!(resumed.fish[0].screen_x, 250.0);
         assert_eq!(resumed.fish[0].screen_y, 180.0);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn missing_startup_containers_keep_every_saved_fish() {
+        let path = std::env::temp_dir().join(format!(
+            "khoai-fish-missing-containers-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut saved = world();
+        let identities: Vec<_> = saved
+            .fish
+            .iter()
+            .map(|fish| (fish.id, fish.species_id))
+            .collect();
+        for fish in &mut saved.fish {
+            fish.current_container = PathBuf::from(format!("/Desktop/missing-{}", fish.id));
+            fish.depth = 1;
+        }
+        saved.save_state(&path).unwrap();
+        let mut restored = world();
+        restored.set_containers(Vec::new());
+        assert!(restored.restore_state(&path).unwrap());
+        assert_eq!(restored.fish.len(), identities.len());
+        assert_eq!(
+            restored
+                .fish
+                .iter()
+                .map(|fish| (fish.id, fish.species_id))
+                .collect::<Vec<_>>(),
+            identities
+        );
+        assert!(restored.fish.iter().all(|fish| {
+            fish.current_container == Path::new("/Desktop")
+                && fish.depth == 0
+                && fish.owner_window_id == 0
+                && !fish.dormant
+                && fish.screen_x.is_finite()
+                && fish.screen_y.is_finite()
+        }));
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn dormant_off_desktop_fish_ascend_through_real_parents_one_at_a_time() {

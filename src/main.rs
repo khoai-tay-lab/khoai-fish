@@ -232,6 +232,10 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             if overlay.input()?.quit {
                 break;
             }
+            if last_state_save.elapsed() >= Duration::from_secs(15) {
+                world.save_state_if_changed(&state_path)?;
+                last_state_save = Instant::now();
+            }
             std::thread::park_timeout(Duration::from_millis(50));
             continue;
         }
@@ -350,7 +354,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             world.step(dt, hour, input.cursor);
             remaining -= dt;
         }
-        if last_state_save.elapsed() >= Duration::from_secs(60) {
+        if last_state_save.elapsed() >= Duration::from_secs(15) {
             world.refresh_usage_weights();
             world.save_state_if_changed(&state_path)?;
             last_state_save = Instant::now();
@@ -482,6 +486,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     }
     let state_path = daemon::state_path()?;
     world.restore_state(&state_path)?;
+    overlay.install_shutdown_state(state_path.clone(), world.state_bytes()?);
     let mut watcher = WindowsWatcher::new(&desktop)?;
     let (config_tx, config_rx) = mpsc::channel();
     let mut config_watcher = notify::recommended_watcher(move |event| {
@@ -567,6 +572,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                 Err(error) => eprintln!("khoai-fish: config reload failed: {error}"),
             }
         }
+        if config_changed {
+            overlay.update_shutdown_state(world.state_bytes()?);
+        }
         let elapsed = start.duration_since(previous).as_secs_f32();
         previous = start;
         let input = overlay.input()?;
@@ -574,6 +582,10 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             break;
         }
         if app_config.paused {
+            if last_state_save.elapsed() >= Duration::from_secs(15) {
+                world.save_state_if_changed(&state_path)?;
+                last_state_save = Instant::now();
+            }
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -697,7 +709,8 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             world.step(dt, hour, input.cursor);
             remaining -= dt;
         }
-        if last_state_save.elapsed() >= Duration::from_secs(60) {
+        overlay.update_shutdown_state(world.state_bytes()?);
+        if last_state_save.elapsed() >= Duration::from_secs(15) {
             world.refresh_usage_weights();
             world.save_state_if_changed(&state_path)?;
             last_state_save = Instant::now();
