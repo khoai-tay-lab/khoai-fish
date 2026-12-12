@@ -2443,6 +2443,7 @@ impl World {
                 tank_bounds,
                 focused_cursor,
                 self.config.cursor_flee_radius,
+                s.food_smell_radius.unwrap_or(self.config.food_smell_radius),
                 s.base_speed * 25.,
                 attraction,
                 dt,

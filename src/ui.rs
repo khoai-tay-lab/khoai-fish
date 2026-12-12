@@ -61,6 +61,8 @@ enum Key {
     Language,
     DesktopPath,
     CursorRadius,
+    FoodSmellRadius,
+    SpeciesSmellOverride,
     DiveProbability,
     PriorityFolders,
     NoApps,
@@ -132,6 +134,8 @@ const TEXT: &[(&str, &str)] = &[
     ("Language", "Ngôn ngữ"),
     ("Desktop folder", "Thư mục Màn hình nền"),
     ("Cursor flee radius", "Bán kính tránh con trỏ"),
+    ("Food Smell Radius (px)", "Bán kính đánh hơi thức ăn (px)"),
+    ("Override for this species", "Ghi đè cho loài này"),
     ("Dive probability", "Xác suất lặn"),
     ("Priority folders", "Thư mục ưu tiên"),
     (
@@ -487,6 +491,14 @@ impl FishUi {
             }
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(t.tr(Key::FoodSmellRadius));
+            ui.add(egui::Slider::new(
+                &mut self.config.food_smell_radius,
+                1.0..=1000.0,
+            ));
+        });
+        ui.separator();
         let species = &mut self.config.species[self.selected];
         ui.label(t.tr(Key::Preview));
         let (rect, _) = ui.allocate_exact_size(
@@ -528,6 +540,18 @@ impl FishUi {
                         }
                     });
                 ui.end_row();
+                let mut override_smell = species.food_smell_radius.is_some();
+                ui.label(t.tr(Key::SpeciesSmellOverride));
+                if ui.checkbox(&mut override_smell, "").changed() {
+                    species.food_smell_radius =
+                        override_smell.then_some(self.config.food_smell_radius);
+                }
+                ui.end_row();
+                if let Some(radius) = species.food_smell_radius.as_mut() {
+                    ui.label(t.tr(Key::FoodSmellRadius));
+                    ui.add(egui::Slider::new(radius, 1.0..=1000.0));
+                    ui.end_row();
+                }
                 ui.label(t.tr(Key::ActiveFrom));
                 ui.add(egui::DragValue::new(&mut species.active_hours[0]).range(0..=23));
                 ui.end_row();

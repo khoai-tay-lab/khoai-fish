@@ -25,6 +25,10 @@ fn default_true() -> bool {
     true
 }
 
+pub fn default_food_smell_radius() -> f32 {
+    260.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowMode {
     FullWindow,
@@ -61,6 +65,8 @@ pub struct SpeciesConfig {
     pub archetype: BehaviorArchetype,
     pub scale: f32,
     pub speed: f32,
+    #[serde(default)]
+    pub food_smell_radius: Option<f32>,
     pub active_hours: [u8; 2],
     pub head_glyph: String,
     pub body_glyph: String,
@@ -87,6 +93,7 @@ impl From<&Species> for SpeciesConfig {
             archetype: species.behavior,
             scale: species.visual_scale,
             speed: species.base_speed,
+            food_smell_radius: species.food_smell_radius,
             active_hours: [
                 species.active_start_hour as u8,
                 species.active_end_hour as u8,
@@ -140,6 +147,7 @@ impl SpeciesConfig {
             accent_color: Some(rgb24(self.accent_color)),
             eye_color: Some(rgb24(self.head_color)),
             base_speed: self.speed,
+            food_smell_radius: self.food_smell_radius,
             active_start_hour: self.active_hours[0] as u32,
             active_end_hour: self.active_hours[1] as u32,
             color: rgb24(self.body_color),
@@ -178,6 +186,8 @@ pub struct AppConfig {
     pub ignored_keywords: Vec<String>,
     pub autostart: bool,
     pub cursor_flee_radius: f32,
+    #[serde(default = "default_food_smell_radius")]
+    pub food_smell_radius: f32,
     pub base_dive_probability: f32,
     pub desktop_path: String,
 }
@@ -207,6 +217,7 @@ impl Default for AppConfig {
             ignored_keywords: Vec::new(),
             autostart: true,
             cursor_flee_radius: 90.0,
+            food_smell_radius: default_food_smell_radius(),
             base_dive_probability: 0.4,
             desktop_path: "~/Desktop".into(),
         }
@@ -303,6 +314,8 @@ impl AppConfig {
             || self.desktop_path.is_empty()
             || !self.cursor_flee_radius.is_finite()
             || self.cursor_flee_radius < 0.0
+            || !self.food_smell_radius.is_finite()
+            || self.food_smell_radius <= 0.0
             || !self.base_dive_probability.is_finite()
             || !(0.0..=1.0).contains(&self.base_dive_probability)
             || self.species.iter().any(|item| {
@@ -312,6 +325,9 @@ impl AppConfig {
                     || !item.speed.is_finite()
                     || item.speed <= 0.0
                     || item.speed > 10.0
+                    || item
+                        .food_smell_radius
+                        .is_some_and(|radius| !radius.is_finite() || radius <= 0.0)
                     || item.active_hours.iter().any(|hour| *hour > 23)
                     || item.tail_glyph.is_empty()
                     || item.head_glyph.is_empty()
@@ -343,6 +359,7 @@ impl AppConfig {
                 fps: self.fps,
                 total_fish: self.species.iter().map(|item| item.count).sum(),
                 cursor_flee_radius: self.cursor_flee_radius,
+                food_smell_radius: self.food_smell_radius,
                 base_dive_probability: self.base_dive_probability,
                 desktop_path: self.desktop_path.clone(),
             },
@@ -660,6 +677,26 @@ mod tests {
         assert_eq!(runtime.total_fish, 75);
         assert_eq!(species.len(), counts.len());
         assert_eq!(species[0].sprite, "◢≈•❯");
+    }
+
+    #[test]
+    fn smell_radius_defaults_and_species_override_survive_conversion() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("food_smell_radius");
+        value["species"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("food_smell_radius");
+        let mut config: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.food_smell_radius, 260.0);
+        assert_eq!(config.species[0].food_smell_radius, None);
+        config.food_smell_radius = 300.0;
+        config.species[0].food_smell_radius = Some(120.0);
+        config.validate().unwrap();
+        let (runtime, species, _) = config.runtime();
+        assert_eq!(runtime.food_smell_radius, 300.0);
+        assert_eq!(species[0].food_smell_radius, Some(120.0));
+        assert_eq!(species[1].food_smell_radius, None);
     }
 
     #[test]

@@ -2,7 +2,8 @@ use super::types::*;
 use rand::Rng;
 pub const FOOD_LIFETIME: f32 = 120.;
 const FOOD_DAMPING: f32 = 4.5;
-const FORAGE_SPEED_MULTIPLIER: f32 = 1.85;
+const FORAGE_SPEED_MULTIPLIER: f32 = 1.8;
+const MAX_TURN_RATE: f32 = 3.2;
 pub const ACTIVE_EMERGENCE_PROBABILITY: f32 = 0.90;
 pub const ACTIVE_DESKTOP_ENTRY_PROBABILITY: f32 = 0.10;
 
@@ -167,6 +168,55 @@ pub fn food_burst_velocity(rng: &mut impl Rng) -> (f32, f32) {
     (theta.cos() * speed, theta.sin() * speed)
 }
 
+fn scent_sample(id: usize, phase: f32) -> f32 {
+    let tick = (phase.max(0.0) * 4.0).floor() as u32;
+    let mut value = (id as u32).wrapping_mul(0x9e3779b9) ^ tick.wrapping_mul(0x85ebca6b);
+    value ^= value >> 16;
+    value = value.wrapping_mul(0x7feb352d);
+    value ^= value >> 15;
+    value = value.wrapping_mul(0x846ca68b);
+    value ^= value >> 16;
+    value as f32 / u32::MAX as f32 * 2.0 - 1.0
+}
+
+fn scent_direction(dx: f32, dy: f32, radius: f32, sample: f32) -> ((f32, f32), f32) {
+    let distance = dx.hypot(dy);
+    let ratio = (distance / radius).clamp(0.0, 1.0);
+    let angle = dy.atan2(dx) + sample.clamp(-1.0, 1.0) * 0.65 * ratio;
+    ((angle.cos(), angle.sin()), ratio)
+}
+
+fn forage_speed(max_speed: f32, ratio: f32) -> f32 {
+    max_speed * FORAGE_SPEED_MULTIPLIER * (1.0 - 0.25 * ratio)
+}
+
+fn integrate_steering(f: &mut Fish, desired: (f32, f32), max_accel: f32, dt: f32) {
+    if dt <= 0.0 {
+        return;
+    }
+    let current_speed = f.vx.hypot(f.vy);
+    let desired_speed = desired.0.hypot(desired.1);
+    let mut target = desired;
+    if current_speed > 0.001 && desired_speed > 0.001 {
+        let heading = f.vy.atan2(f.vx);
+        let desired_heading = desired.1.atan2(desired.0);
+        let delta = (desired_heading - heading + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        let next = heading + delta.clamp(-MAX_TURN_RATE * dt, MAX_TURN_RATE * dt);
+        target = (next.cos() * desired_speed, next.sin() * desired_speed);
+    }
+    let change = (target.0 - f.vx, target.1 - f.vy);
+    let change_length = change.0.hypot(change.1);
+    let scale = if change_length > max_accel * dt {
+        max_accel * dt / change_length
+    } else {
+        1.0
+    };
+    f.vx += change.0 * scale;
+    f.vy += change.1 * scale;
+}
+
 pub fn connected_windows(owner: u64, pools: &[WindowPool]) -> Vec<u64> {
     let mut connected = vec![owner];
     if owner == 0 {
@@ -196,6 +246,7 @@ pub fn steer(
     bounds: Rect,
     cursor: Option<(f32, f32)>,
     radius: f32,
+    food_smell_radius: f32,
     speed: f32,
     attraction: Option<(f32, f32, f32)>,
     dt: f32,
@@ -290,29 +341,21 @@ pub fn steer(
                         return None;
                     }
                     let bounds = food_bounds(food, neighbors.pools)?;
-                    let (point, travel) = food_intercept(f, food, bounds, speed)?;
                     let distance = (food.x - f.screen_x).hypot(food.y - f.screen_y);
-                    let competitors = neighbors
-                        .fish
-                        .iter()
-                        .filter(|peer| {
-                            !peer.dormant
-                                && peer.state == FishState::SeekFood
-                                && neighbors.tanks.contains(&peer.owner_window_id)
-                                && peer.target_food_id == Some(food.id)
-                                && (food.x - peer.screen_x).hypot(food.y - peer.screen_y) < distance
-                        })
-                        .take(3)
-                        .count();
-                    (competitors < 3).then_some((food, point, travel, competitors))
+                    if distance > food_smell_radius
+                        || food_intercept(f, food, bounds, speed).is_none()
+                    {
+                        return None;
+                    }
+                    Some((food, distance))
                 })
-                .min_by(|a, b| a.3.cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
         })
         .flatten();
     f.target_food_id = if fleeing {
         None
     } else {
-        target.map(|(food, _, _, _)| food.id)
+        target.map(|(food, _)| food.id)
     };
     if f.state != FishState::Evacuate {
         f.state = if fleeing {
@@ -330,9 +373,6 @@ pub fn steer(
             dx * profile.cursor_force
         };
         ay += dy * profile.cursor_force;
-    } else if let Some((_, (target_x, target_y), _, _)) = target {
-        ax += (target_x - f.screen_x) * 3.;
-        ay += (target_y - f.screen_y) * 3.;
     }
     let dash = species.behavior == BehaviorArchetype::PatrolPredator
         && (f.visual_phase + f.id as f32 * 1.7).rem_euclid(8.) < 0.45;
@@ -341,31 +381,55 @@ pub fn steer(
         ax += f.vx / length * speed * 5.;
         ay += f.vy / length * speed * 5.;
     }
-    f.vx += ax * dt * profile.turning;
-    f.vy += ay * dt * profile.turning;
-    let length = f.vx.hypot(f.vy).max(0.001);
-    let cap = speed
-        * match f.state {
-            FishState::SwimIdle if dash => 2.3,
-            FishState::SwimIdle => 1.,
-            FishState::SeekFood => FORAGE_SPEED_MULTIPLIER,
-            _ => 2.,
-        };
-    let desired = length.clamp(speed * 0.4, cap);
-    f.vx = f.vx / length * desired;
-    f.vy = f.vy / length * desired;
-    if !fleeing && target.is_none() {
-        if let Some((x, y, weight)) = attraction {
-            let dx = x - f.screen_x;
-            let dy = y - f.screen_y;
-            let distance = dx.hypot(dy);
-            if distance > 1. {
-                let blend = 1. - (-5. * weight * dt).exp();
-                f.vx += (dx / distance * speed - f.vx) * blend;
-                f.vy += (dy / distance * speed - f.vy) * blend;
+    let desired = if !fleeing {
+        target.map(|(food, _)| {
+            let dx = food.x - f.screen_x;
+            let dy = food.y - f.screen_y;
+            let ((ux, uy), ratio) = scent_direction(
+                dx,
+                dy,
+                food_smell_radius,
+                scent_sample(f.id, f.visual_phase),
+            );
+            let heading = if dx.hypot(dy) < 0.001 {
+                let length = f.vx.hypot(f.vy).max(0.001);
+                (f.vx / length, f.vy / length)
+            } else {
+                (ux, uy)
+            };
+            let sprint = forage_speed(speed, ratio);
+            (heading.0 * sprint, heading.1 * sprint)
+        })
+    } else {
+        None
+    };
+    let desired = desired.unwrap_or_else(|| {
+        let mut heading = (
+            f.vx + ax * dt * profile.turning,
+            f.vy + ay * dt * profile.turning,
+        );
+        if !fleeing {
+            if let Some((x, y, weight)) = attraction {
+                heading.0 += (x - f.screen_x) * weight;
+                heading.1 += (y - f.screen_y) * weight;
             }
         }
-    }
+        let length = heading.0.hypot(heading.1);
+        let unit = if length > 0.001 {
+            (heading.0 / length, heading.1 / length)
+        } else {
+            (1.0, 0.0)
+        };
+        let target_speed = if dash {
+            speed * 2.3
+        } else if fleeing {
+            speed * 2.0
+        } else {
+            speed
+        };
+        (unit.0 * target_speed, unit.1 * target_speed)
+    });
+    integrate_steering(f, desired, speed * 8.0, dt);
     f.screen_x += f.vx * dt;
     f.screen_y += f.vy * dt;
     update_facing(f);
@@ -549,6 +613,7 @@ mod tests {
             },
             None,
             50.,
+            260.,
             30.,
             None,
             0.05,
@@ -656,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn three_closer_pursuers_redirect_fish_to_another_pellet() {
+    fn nearest_pellet_wins_even_when_other_fish_chase_it() {
         let pool = WindowPool {
             window_id: 0,
             target_path: "/Desktop".into(),
@@ -701,12 +766,141 @@ mod tests {
             },
             Some((-1000., -1000.)),
             50.,
+            260.,
             30.,
             None,
             0.1,
         );
-        assert_eq!(fish.target_food_id, Some(2));
+        assert_eq!(fish.target_food_id, Some(1));
         assert_eq!(fish.state, FishState::SeekFood);
+    }
+
+    #[test]
+    fn smell_radius_includes_boundary_and_ignores_pellets_beyond_it() {
+        let pool = WindowPool {
+            window_id: 0,
+            target_path: "/Desktop".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 1000,
+            },
+            is_minimized: false,
+        };
+        let species: Vec<Species> =
+            serde_json::from_str(include_str!("../../assets/species.json")).unwrap();
+        let mut fish = fish_at(0, 100., 100., 0, "/Desktop");
+        let far = pellet(1, 361., 100., None, "/Desktop");
+        let boundary = pellet(2, 360., 100., None, "/Desktop");
+        let far_only = [far.clone()];
+        let both = [far, boundary];
+        for (food, expected) in [(&far_only[..], None), (&both[..], Some(2))] {
+            steer(
+                &mut fish,
+                &species[0],
+                &Neighbors {
+                    fish: &[],
+                    species: &species,
+                    food,
+                    tanks: &[0],
+                    pools: std::slice::from_ref(&pool),
+                },
+                pool.bounds,
+                None,
+                50.,
+                260.,
+                30.,
+                None,
+                0.0,
+            );
+            assert_eq!(fish.target_food_id, expected);
+        }
+    }
+
+    #[test]
+    fn scent_noise_scales_with_distance_and_refreshes_quarterly() {
+        let (far, far_ratio) = scent_direction(260., 0., 260., 1.);
+        let (near, near_ratio) = scent_direction(26., 0., 260., 1.);
+        let (at_food, zero_ratio) = scent_direction(0., 0., 260., 1.);
+        assert_eq!((far_ratio, near_ratio, zero_ratio), (1., 0.1, 0.));
+        assert!((far.1.atan2(far.0) - 0.65).abs() < 1e-6);
+        assert!((near.1.atan2(near.0) - 0.065).abs() < 1e-6);
+        assert!(at_food.1.abs() < 1e-6);
+        assert_eq!(scent_sample(7, 0.01), scent_sample(7, 0.24));
+        assert_ne!(scent_sample(7, 0.24), scent_sample(7, 0.25));
+        assert!((-1.0..=1.0).contains(&scent_sample(7, 0.25)));
+    }
+
+    #[test]
+    fn forage_sprint_speed_rises_as_fish_gets_close() {
+        assert!((forage_speed(30., 1.) - 40.5).abs() < 1e-5);
+        assert!((forage_speed(30., 0.) - 54.).abs() < 1e-5);
+
+        let pool = WindowPool {
+            window_id: 0,
+            target_path: "/Desktop".into(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 1000,
+            },
+            is_minimized: false,
+        };
+        let species: Vec<Species> =
+            serde_json::from_str(include_str!("../../assets/species.json")).unwrap();
+        let food = [pellet(1, 350., 100., None, "/Desktop")];
+        let mut fish = fish_at(0, 100., 100., 0, "/Desktop");
+        for _ in 0..5 {
+            let before = fish.vx.hypot(fish.vy);
+            steer(
+                &mut fish,
+                &species[0],
+                &Neighbors {
+                    fish: &[],
+                    species: &species,
+                    food: &food,
+                    tanks: &[0],
+                    pools: std::slice::from_ref(&pool),
+                },
+                pool.bounds,
+                None,
+                50.,
+                260.,
+                30.,
+                None,
+                0.1,
+            );
+            assert!(fish.vx.hypot(fish.vy) - before <= 24.01);
+        }
+        assert_eq!(fish.state, FishState::SeekFood);
+        assert!(fish.vx.hypot(fish.vy) > 30.);
+    }
+
+    #[test]
+    fn turn_limit_carries_momentum_through_a_curved_overshoot() {
+        let mut fish = fish_at(0, 100., 100., 0, "/Desktop");
+        fish.vx = 54.;
+        let mut previous_heading = 0.0_f32;
+        let mut saw_sideways_motion = false;
+        for tick in 0..12 {
+            integrate_steering(&mut fish, (-54., 0.), 240., 0.1);
+            let heading = fish.vy.atan2(fish.vx);
+            let delta = (heading - previous_heading + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            assert!(delta.abs() <= MAX_TURN_RATE * 0.1 + 1e-5);
+            if tick == 0 {
+                assert!(fish.vx > 0.);
+            }
+            fish.screen_x += fish.vx * 0.1;
+            fish.screen_y += fish.vy * 0.1;
+            saw_sideways_motion |= fish.screen_y < 99.;
+            previous_heading = heading;
+        }
+        assert!(saw_sideways_motion);
+        assert!(fish.vx < 0.);
     }
     #[test]
     fn radial_food_velocity_varies_and_decelerates_to_rest() {

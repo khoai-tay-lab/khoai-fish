@@ -98,6 +98,8 @@ pub struct Species {
     #[serde(default)]
     pub eye_color: Option<u32>,
     pub base_speed: f32,
+    #[serde(default)]
+    pub food_smell_radius: Option<f32>,
     pub active_start_hour: u32,
     pub active_end_hour: u32,
     pub color: u32,
@@ -170,6 +172,8 @@ pub struct Config {
     pub fps: u32,
     pub total_fish: usize,
     pub cursor_flee_radius: f32,
+    #[serde(default = "super::config::default_food_smell_radius")]
+    pub food_smell_radius: f32,
     pub base_dive_probability: f32,
     pub desktop_path: String,
 }
@@ -179,6 +183,7 @@ impl Default for Config {
             fps: 30,
             total_fish: 75,
             cursor_flee_radius: 90.0,
+            food_smell_radius: super::config::default_food_smell_radius(),
             base_dive_probability: 0.4,
             desktop_path: "~/Desktop".into(),
         }
@@ -190,6 +195,8 @@ impl Config {
             || !(1..=1000).contains(&self.total_fish)
             || !self.cursor_flee_radius.is_finite()
             || self.cursor_flee_radius < 0.
+            || !self.food_smell_radius.is_finite()
+            || self.food_smell_radius <= 0.
             || !(0.0..=1.0).contains(&self.base_dive_probability)
             || self.desktop_path.is_empty()
         {
