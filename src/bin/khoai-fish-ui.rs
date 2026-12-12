@@ -1,10 +1,16 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
 use khoai_fish::core::{
     config::{self, AllowedAppClass, AppConfig, WindowMode},
+    daemon,
     sprite::{head_glyph, mirrored_glyph, visual_heading, wave_anchor_offset},
     types::BehaviorArchetype,
 };
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -62,6 +68,14 @@ enum Key {
     Unsaved,
     FishLimit,
     UpdateHint,
+    ConfirmTitle,
+    ConfirmMessage,
+    ConfirmApply,
+    Cancel,
+    Running,
+    Stopped,
+    StartAquarium,
+    StopAquarium,
 }
 
 const TEXT: &[(&str, &str)] = &[
@@ -107,10 +121,7 @@ const TEXT: &[(&str, &str)] = &[
     ("Start with session", "Khởi động cùng phiên"),
     ("Check for updates", "Kiểm tra cập nhật"),
     ("Save & Apply", "Lưu & Áp dụng"),
-    (
-        "Saved. The aquarium will reload automatically.",
-        "Đã lưu. Bể cá sẽ tự tải lại.",
-    ),
+    ("Saved to", "Đã lưu vào"),
     ("Error", "Lỗi"),
     ("Language", "Ngôn ngữ"),
     ("Desktop folder", "Thư mục Màn hình nền"),
@@ -130,6 +141,17 @@ const TEXT: &[(&str, &str)] = &[
         "Opens the latest release page in your browser.",
         "Mở trang bản phát hành mới nhất trong trình duyệt.",
     ),
+    ("Confirm Aquarium Reset", "Xác nhận đặt lại bể cá"),
+    (
+        "Saving and applying will clear all current fish and state, then spawn the new aquarium configuration. Continue?",
+        "Lưu và áp dụng sẽ xóa toàn bộ đàn cá cùng trạng thái cũ và khởi chạy bộ cá mới. Bạn có muốn tiếp tục không?",
+    ),
+    ("Confirm & Apply", "Xác nhận & Áp dụng"),
+    ("Cancel", "Hủy"),
+    ("Running", "Đang chạy"),
+    ("Stopped", "Đã dừng"),
+    ("Start Aquarium", "Khởi chạy bể cá"),
+    ("Stop Aquarium", "Dừng bể cá"),
 ];
 
 struct I18n<'a>(&'a str);
@@ -375,7 +397,7 @@ struct FishUi {
     detected_classes: Vec<String>,
     status: String,
     status_error: bool,
-    autostart_applied: bool,
+    confirm_apply: bool,
 }
 
 impl FishUi {
@@ -383,7 +405,6 @@ impl FishUi {
         install_font(ctx);
         let path = config::config_path()?;
         let config = config::load_or_create(&path)?;
-        let autostart_applied = config.autostart;
         Ok(Self {
             config,
             path,
@@ -393,7 +414,7 @@ impl FishUi {
             detected_classes: detect_window_classes(),
             status: String::new(),
             status_error: false,
-            autostart_applied,
+            confirm_apply: false,
         })
     }
 
@@ -635,12 +656,50 @@ impl FishUi {
     }
 
     fn system(&mut self, ui: &mut egui::Ui) {
-        let t = I18n(&self.config.language);
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let language = self.config.language.clone();
+        let t = I18n(&language);
         ui.horizontal(|ui| {
             ui.label(t.tr(Key::DesktopPath));
             ui.text_edit_singleline(&mut self.config.desktop_path);
         });
         ui.checkbox(&mut self.config.autostart, t.tr(Key::Autostart));
+        let running = daemon::running_pid();
+        ui.horizontal(|ui| {
+            let label = match running.as_ref() {
+                Ok(Some(_)) => t.tr(Key::Running),
+                _ => t.tr(Key::Stopped),
+            };
+            ui.label(label);
+            let button = if matches!(running.as_ref(), Ok(Some(_))) {
+                Key::StopAquarium
+            } else {
+                Key::StartAquarium
+            };
+            if ui.button(t.tr(button)).clicked() {
+                let result = if matches!(running.as_ref(), Ok(Some(_))) {
+                    daemon::stop()
+                } else {
+                    daemon::start()
+                };
+                match result {
+                    Ok(()) => {
+                        self.status = I18n(&self.config.language)
+                            .tr(if matches!(running.as_ref(), Ok(Some(_))) {
+                                Key::Stopped
+                            } else {
+                                Key::Running
+                            })
+                            .to_owned();
+                        self.status_error = false;
+                    }
+                    Err(error) => self.set_error(error),
+                }
+            }
+        });
+        if let Err(error) = running {
+            ui.label(format!("{}: {error}", t.tr(Key::Error)));
+        }
         if ui
             .button(t.tr(Key::CheckUpdates))
             .on_hover_text(t.tr(Key::UpdateHint))
@@ -649,6 +708,49 @@ impl FishUi {
             ui.ctx().open_url(egui::OpenUrl::new_tab(
                 "https://github.com/khoai-tay-lab/khoai-fish/releases/latest",
             ));
+        }
+    }
+
+    fn set_error(&mut self, error: impl std::fmt::Display) {
+        self.status = format!("{}: {error}", I18n(&self.config.language).tr(Key::Error));
+        self.status_error = true;
+    }
+
+    fn apply_confirmed(&mut self) {
+        if let Err(error) = config::save_atomic(&self.path, &self.config) {
+            self.set_error(error);
+            return;
+        }
+        self.status = format!(
+            "{} {}",
+            I18n(&self.config.language).tr(Key::Saved),
+            self.path.display()
+        );
+        self.status_error = false;
+        if let Err(error) = daemon::stop() {
+            self.set_error(format!("{}; {error}", self.status));
+            return;
+        }
+        match daemon::state_path().and_then(|path| std::fs::remove_file(path)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.set_error(format!("{}; {error}", self.status));
+                return;
+            }
+        }
+        let autostart_error = sync_autostart(self.config.autostart).err();
+        let start_error = daemon::start().err();
+        if autostart_error.is_some() || start_error.is_some() {
+            let mut errors = Vec::new();
+            if let Some(error) = autostart_error {
+                errors.push(format!("autostart: {error}"));
+            }
+            if let Some(error) = start_error {
+                errors.push(format!("aquarium: {error}"));
+            }
+            self.status = format!("{}; {}", self.status, errors.join("; "));
+            self.status_error = true;
         }
     }
 }
@@ -715,40 +817,60 @@ impl eframe::App for FishUi {
                     .button(I18n(&self.config.language).tr(Key::SaveApply))
                     .clicked()
                 {
-                    let result = config::save_atomic(&self.path, &self.config).and_then(|_| {
-                        if self.autostart_applied != self.config.autostart {
-                            sync_autostart(self.config.autostart)?;
-                            self.autostart_applied = self.config.autostart;
-                        }
-                        Ok(())
-                    });
-                    match result {
-                        Ok(()) => {
-                            self.status = I18n(&self.config.language).tr(Key::Saved).into();
-                            self.status_error = false;
-                        }
-                        Err(error) => {
-                            self.status =
-                                format!("{}: {error}", I18n(&self.config.language).tr(Key::Error));
-                            self.status_error = true;
-                        }
-                    }
+                    self.confirm_apply = true;
                 }
-                let status = if self.status.is_empty() {
-                    I18n(&self.config.language).tr(Key::Unsaved)
+                if self.status.is_empty() {
+                    ui.label(I18n(&self.config.language).tr(Key::Unsaved));
                 } else {
-                    &self.status
-                };
-                ui.colored_label(
-                    if self.status_error {
-                        egui::Color32::LIGHT_RED
+                    let (background, foreground) = if self.status_error {
+                        (
+                            egui::Color32::from_rgb(80, 33, 37),
+                            egui::Color32::LIGHT_RED,
+                        )
                     } else {
-                        ui.visuals().text_color()
-                    },
-                    status,
-                );
+                        (
+                            egui::Color32::from_rgb(27, 70, 51),
+                            egui::Color32::LIGHT_GREEN,
+                        )
+                    };
+                    egui::Frame::default()
+                        .fill(background)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .corner_radius(4)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.status).color(foreground),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(&self.status);
+                        });
+                }
             });
         });
+        if self.confirm_apply {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::new("confirm_aquarium_reset")).show(ctx, |ui| {
+                let t = I18n(&self.config.language);
+                ui.set_max_width(440.0);
+                ui.heading(t.tr(Key::ConfirmTitle));
+                ui.add_space(12.0);
+                ui.label(t.tr(Key::ConfirmMessage));
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    confirm = ui.button(t.tr(Key::ConfirmApply)).clicked();
+                    cancel = ui.button(t.tr(Key::Cancel)).clicked();
+                });
+            });
+            if confirm || cancel {
+                self.confirm_apply = false;
+                if confirm {
+                    self.apply_confirmed();
+                }
+            }
+        }
     }
 }
 
@@ -827,39 +949,44 @@ fn detect_window_classes() -> Vec<String> {
 #[cfg(target_os = "linux")]
 fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-    let unit_dir = home.join(".config/systemd/user");
-    let unit = unit_dir.join("khoai-fish.service");
+    let old_unit = home.join(".config/systemd/user/khoai-fish.service");
+    let old_link = home.join(".config/systemd/user/default.target.wants/khoai-fish.service");
+    let had_old_unit = old_unit.exists();
+    if had_old_unit {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "--now", "khoai-fish.service"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    remove_if_present(&old_link)?;
+    remove_if_present(&old_unit)?;
+    if had_old_unit {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let directory = home.join(".config/autostart");
+    let entry = directory.join("khoai-fish.desktop");
     if enabled {
-        std::fs::create_dir_all(&unit_dir)?;
-        let daemon = std::env::current_exe()?.with_file_name("khoai-fish");
-        if !daemon.is_file() {
-            return Err("khoai-fish binary must be next to khoai-fish-ui".into());
-        }
+        std::fs::create_dir_all(&directory)?;
+        let daemon = daemon::daemon_binary()?;
         let escaped = daemon
             .display()
             .to_string()
+            .replace('\\', "\\\\")
             .replace('%', "%%")
-            .replace('"', "\\\"");
-        std::fs::write(&unit, format!("[Unit]\nDescription=Khoai Fish aquarium\n[Service]\nExecStart=\"{escaped}\"\nRestart=on-failure\n[Install]\nWantedBy=default.target\n"))?;
-    }
-    let reload = std::process::Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .status()?;
-    if !reload.success() {
-        return Err("systemctl --user daemon-reload failed".into());
-    }
-    let status = std::process::Command::new("systemctl")
-        .args(if enabled {
-            ["--user", "enable", "--now", "khoai-fish.service"]
-        } else {
-            ["--user", "disable", "--now", "khoai-fish.service"]
-        })
-        .status()?;
-    if !status.success() {
-        return Err("systemctl --user autostart change failed".into());
-    }
-    if !enabled && unit.exists() {
-        std::fs::remove_file(unit)?;
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        std::fs::write(
+            &entry,
+            format!("[Desktop Entry]\nType=Application\nName=khoai-fish\nExec=\"{escaped}\"\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n"),
+        )?;
+    } else if entry.exists() {
+        std::fs::remove_file(entry)?;
     }
     Ok(())
 }
@@ -868,21 +995,31 @@ fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
 fn sync_autostart(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     let startup = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is not set")?)
         .join("Microsoft/Windows/Start Menu/Programs/Startup");
-    let script = startup.join("khoai-fish.cmd");
+    let script = startup.join("khoai-fish.bat");
+    remove_if_present(&startup.join("khoai-fish.cmd"))?;
     if enabled {
-        std::fs::create_dir_all(startup)?;
-        let daemon = std::env::current_exe()?.with_file_name("khoai-fish.exe");
-        if !daemon.is_file() {
-            return Err("khoai-fish.exe must be next to khoai-fish-ui.exe".into());
-        }
+        std::fs::create_dir_all(&startup)?;
+        let daemon = daemon::daemon_binary()?;
         std::fs::write(
             script,
-            format!("@echo off\r\nstart \"\" \"{}\"\r\n", daemon.display()),
+            format!(
+                "@echo off\r\nstart \"\" \"{}\"\r\n",
+                daemon.display().to_string().replace('%', "%%")
+            ),
         )?;
     } else if script.exists() {
         std::fs::remove_file(script)?;
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -913,7 +1050,7 @@ mod tests {
     use super::*;
     #[test]
     fn both_languages_have_every_translation() {
-        assert_eq!(TEXT.len(), Key::UpdateHint as usize + 1);
+        assert_eq!(TEXT.len(), Key::StopAquarium as usize + 1);
         for index in 0..TEXT.len() {
             assert!(!TEXT[index].0.trim().is_empty(), "English key {index}");
             assert!(!TEXT[index].1.trim().is_empty(), "Vietnamese key {index}");

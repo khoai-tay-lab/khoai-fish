@@ -158,7 +158,7 @@ impl Default for AppConfig {
             species,
             allowed_app_classes: Vec::new(),
             priority_folders: Vec::new(),
-            autostart: false,
+            autostart: true,
             cursor_flee_radius: 90.0,
             base_dive_probability: 0.4,
             desktop_path: "~/Desktop".into(),
@@ -262,10 +262,15 @@ pub fn load_or_create(path: &Path) -> ConfigResult<AppConfig> {
 
 pub fn save_atomic(path: &Path, config: &AppConfig) -> ConfigResult<()> {
     config.validate()?;
-    let parent = path.parent().ok_or("Invalid configuration path")?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    let name = path.file_name().ok_or("Invalid configuration path")?;
     let temporary = parent.join(format!(
-        ".config-{}-{}.tmp",
+        ".{}-{}-{}.tmp",
+        name.to_string_lossy(),
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -297,13 +302,15 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(target_os = "windows")]
 fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    const REPLACE_EXISTING: u32 = 1;
+    const WRITE_THROUGH: u32 = 8;
     #[link(name = "Kernel32")]
     extern "system" {
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     }
     let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1 | 8) } == 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) } == 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
@@ -320,6 +327,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         restored.validate().unwrap();
         assert_eq!(restored.language, "vi");
+        assert!(restored.autostart);
         assert_eq!(
             restored
                 .species
@@ -374,5 +382,28 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn saving_replaces_an_existing_config_in_the_same_directory() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("khoai-fish-config-{}-{unique}", std::process::id()));
+        let path = root.join("nested/config.json");
+        let mut config = AppConfig::default();
+
+        save_atomic(&path, &config).unwrap();
+        config.fps = 45;
+        save_atomic(&path, &config).unwrap();
+        assert_eq!(load_or_create(&path).unwrap().fps, 45);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        config.fps = 0;
+        assert!(save_atomic(&path, &config).is_err());
+        assert_eq!(load_or_create(&path).unwrap().fps, 45);
+        fs::remove_dir_all(root).unwrap();
     }
 }

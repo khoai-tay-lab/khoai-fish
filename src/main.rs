@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(target_os = "linux")]
 use khoai_fish::core;
@@ -9,6 +10,7 @@ fn run() -> platform::Result<()> {
         core::{
             circadian,
             config::{self, SpeciesConfig},
+            daemon,
             types::Species,
             world::World,
         },
@@ -52,6 +54,10 @@ fn run() -> platform::Result<()> {
         }
         i += 2;
     }
+    if config_path.is_relative() {
+        config_path = std::env::current_dir()?.join(config_path);
+    }
+    let _pid_guard = daemon::PidGuard::acquire()?;
     let mut app_config = config::load_or_create(&config_path)?;
     if let Some(path) = species_path {
         let species: Vec<Species> = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -106,7 +112,7 @@ fn run() -> platform::Result<()> {
             .unwrap_or_else(|_| user_home.clone()),
     );
     world.set_preferred_folders(&app_config.priority_folders, &[]);
-    let state_path = user_home.join(".local/state/khoai-fish/state.json");
+    let state_path = daemon::state_path()?;
     let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
         let mut paths = scan_desktop(&desktop)?;
         if let Some(home) = &home {
@@ -124,6 +130,10 @@ fn run() -> platform::Result<()> {
         config_path.parent().ok_or("Invalid config path")?,
         RecursiveMode::NonRecursive,
     )?;
+    let config_filename = config_path
+        .file_name()
+        .ok_or("Invalid config path")?
+        .to_os_string();
     let mut active_frame = Duration::from_secs_f64(1. / world.config.fps as f64);
     let idle_frame = Duration::from_millis(500);
     let mut previous = Instant::now();
@@ -137,7 +147,10 @@ fn run() -> platform::Result<()> {
         let mut changed_config = false;
         while let Ok(event) = config_rx.try_recv() {
             if let Ok(event) = event {
-                changed_config |= event.paths.iter().any(|path| path == &config_path);
+                changed_config |= event
+                    .paths
+                    .iter()
+                    .any(|path| path.file_name() == Some(config_filename.as_os_str()));
             }
         }
         if changed_config {
@@ -279,6 +292,7 @@ fn run() -> platform::Result<()> {
 }
 #[cfg(target_os = "windows")]
 fn run() -> platform::Result<()> {
+    let _pid_guard = khoai_fish::core::daemon::PidGuard::acquire()?;
     platform::windows::WindowsOverlay::new().map(|_| ())
 }
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]

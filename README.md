@@ -7,7 +7,7 @@
 <p><strong>An ultra-lightweight desktop aquarium overlay and folder ecosystem for Linux and Windows.</strong></p>
 
 <p>
-  <a href="https://github.com/khoai-tay-lab/khoai-fish/releases"><img alt="Version: v0.1.0" src="https://img.shields.io/badge/version-v0.1.0-blue?style=flat-square"></a>
+  <a href="https://github.com/khoai-tay-lab/khoai-fish/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/khoai-tay-lab/khoai-fish?label=version&style=flat-square&color=blue"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
   <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-blue?style=flat-square">
   <img alt="Platform: Linux X11 | Windows" src="https://img.shields.io/badge/platform-Linux%20X11%20%7C%20Windows-blue?style=flat-square">
@@ -56,7 +56,7 @@ Install both binaries into `~/.local/bin` with one command:
 mkdir -p "$HOME/.local/bin" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64 -o "$HOME/.local/bin/khoai-fish" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-linux-x86_64 -o "$HOME/.local/bin/khoai-fish-ui" && chmod +x "$HOME/.local/bin/khoai-fish" "$HOME/.local/bin/khoai-fish-ui"
 ```
 
-Launch the configurator with `~/.local/bin/khoai-fish-ui`. To enable background autostart, turn on **Start with session** under **System & Update**, then select **Save & Apply**. The app installs and enables a `systemd --user` service for the sibling `khoai-fish` binary. For a foreground run, start `~/.local/bin/khoai-fish`. Add `~/.local/bin` to `PATH` if desired.
+Launch the configurator with `~/.local/bin/khoai-fish-ui`. **Start with session** is enabled by default for new configurations. Confirm **Save & Apply** to write `~/.config/autostart/khoai-fish.desktop` and start the aquarium. For a foreground run, start `~/.local/bin/khoai-fish`. Add `~/.local/bin` to `PATH` if desired.
 
 A **full X11/Xorg session** is required, with X11 SHAPE, XInput2, an EWMH window manager, an existing Desktop directory, and a compositor for ARGB transparency. Wayland and XWayland sessions are rejected: X11 cannot enumerate native Wayland windows to clip the overlay safely. Changing `DISPLAY` or running only this app through XWayland does not solve that limit.
 
@@ -66,7 +66,7 @@ Run the install command again to replace both binaries with the latest release. 
 
 ### Windows
 
-Download both Windows files from the table into the same directory, then rename them to `khoai-fish.exe` and `khoai-fish-ui.exe`. The sibling names are required by the UI's Startup toggle. Run `khoai-fish-ui.exe` to edit settings; its **EN / VI** switch changes language immediately. **Save & Apply** writes the Windows configuration file. **Start with session** creates or removes a command file in the Windows Startup folder.
+Download both Windows files from the table into the same directory, then rename them to `khoai-fish.exe` and `khoai-fish-ui.exe`. The UI finds the daemon beside itself or in `PATH`. Run `khoai-fish-ui.exe` to edit settings; its **EN / VI** switch changes language immediately. Confirm **Save & Apply** to write the Windows configuration file. **Start with session** creates or removes `khoai-fish.bat` in the Windows Startup folder.
 
 The Windows aquarium renderer, Explorer window tracker, and file watcher are not implemented. The daemon exits with an error instead of displaying fish, even when Startup is enabled. To update the app, replace the downloaded files. The UI update button opens the release page; `--update` does not perform an update.
 
@@ -81,9 +81,9 @@ The separate `khoai-fish-ui` app keeps GUI dependencies out of the running daemo
 | Aquarium & Species | Swimming preview; name, count, size, speed, archetype, active hours, head/body/tail glyphs, and RGBA colors. |
 | Apps & Folders | Detected and custom window classes, `FullWindow` or `TitlebarOnly` mode, and priority folders selected with a native dialog. |
 | Effects | FPS, idle delay, feeding, bubbles, resize ejection, cursor radius, and dive probability. |
-| System & Update | Desktop path, session autostart, and a link to the latest release. |
+| System & Update | Desktop path, session autostart, live daemon status, Start/Stop Aquarium, and a link to the latest release. |
 
-**VI / EN** switches the app language immediately. **Save & Apply** validates settings and atomically replaces the shared JSON file. The Linux daemon watches it with `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
+**VI / EN** switches the app language immediately. **Save & Apply** opens a bilingual confirmation dialog. Confirming validates and atomically replaces the shared JSON file, stops the running daemon, removes its persisted fish state, and starts a fresh daemon. Canceling leaves both files unchanged. Direct JSON edits still hot-reload in the Linux daemon through `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
 
 ### Direct JSON editing
 
