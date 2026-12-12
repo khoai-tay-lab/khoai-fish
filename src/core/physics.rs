@@ -11,8 +11,44 @@ pub fn should_emerge_on_active_check(roll: f32) -> bool {
     roll < ACTIVE_EMERGENCE_PROBABILITY
 }
 
-pub fn migration_weight(base: f32, usage_multiplier: f32, manual_multiplier: f32) -> f32 {
-    (base.max(0.0) * usage_multiplier.max(0.0) * manual_multiplier.max(0.0)).clamp(0.01, 100.0)
+#[derive(Clone, Copy, Debug)]
+pub struct PosteriorEvidence {
+    pub visit_score: f32,
+    pub recency_rank: Option<usize>,
+    pub current_fish: usize,
+    pub max_capacity: usize,
+    pub distance: f32,
+}
+
+pub fn normalized_posteriors(candidates: &[PosteriorEvidence]) -> Vec<f32> {
+    let prior_total: f32 = candidates
+        .iter()
+        .map(|item| item.visit_score.max(0.0) + 1.0)
+        .sum();
+    if prior_total <= 0.0 {
+        return vec![0.0; candidates.len()];
+    }
+    let weights: Vec<f32> = candidates
+        .iter()
+        .map(|item| {
+            let prior = (item.visit_score.max(0.0) + 1.0) / prior_total;
+            let recency = item
+                .recency_rank
+                .map_or(0.12, |rank| (0.60 - rank as f32 * 0.05).max(0.15));
+            let capacity = if item.max_capacity == 0 {
+                0.0
+            } else {
+                (1.0 - item.current_fish as f32 / item.max_capacity as f32).max(0.0)
+            };
+            let proximity = (-item.distance.max(0.0) / 450.0).exp();
+            prior * recency * capacity * proximity
+        })
+        .collect();
+    let total: f32 = weights.iter().sum();
+    if total <= 0.0 {
+        return vec![0.0; candidates.len()];
+    }
+    weights.into_iter().map(|weight| weight / total).collect()
 }
 
 pub fn weighted_index(weights: &[f32], roll: f32) -> Option<usize> {
@@ -529,14 +565,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weighted_selection_prefers_priority_without_excluding_ordinary_targets() {
-        let ordinary = migration_weight(1.0, 1.0, 1.0);
-        let frequent = migration_weight(1.0, 3.0, 1.0);
-        let pinned = migration_weight(1.0, 3.0, 3.0);
-        assert_eq!(weighted_index(&[ordinary, frequent, pinned], 0.05), Some(0));
-        assert_eq!(weighted_index(&[ordinary, frequent, pinned], 0.2), Some(1));
-        assert_eq!(weighted_index(&[ordinary, frequent, pinned], 0.8), Some(2));
-        assert_eq!(weighted_index(&[], 0.5), None);
+    fn posterior_normalizes_and_full_containers_have_zero_probability() {
+        let evidence = [
+            PosteriorEvidence {
+                visit_score: 0.0,
+                recency_rank: None,
+                current_fish: 0,
+                max_capacity: 10,
+                distance: 50.0,
+            },
+            PosteriorEvidence {
+                visit_score: 8.0,
+                recency_rank: Some(0),
+                current_fish: 0,
+                max_capacity: 10,
+                distance: 100.0,
+            },
+            PosteriorEvidence {
+                visit_score: 20.0,
+                recency_rank: Some(1),
+                current_fish: 10,
+                max_capacity: 10,
+                distance: 10.0,
+            },
+        ];
+        let posterior = normalized_posteriors(&evidence);
+        assert!((posterior.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert_eq!(posterior[2], 0.0);
+        assert!(posterior[1] > posterior[0]);
+        assert_eq!(weighted_index(&posterior, 0.0), Some(0));
+        assert_eq!(weighted_index(&posterior, 0.9), Some(1));
     }
     fn fish_at(id: usize, x: f32, y: f32, owner: u64, path: &str) -> Fish {
         Fish {

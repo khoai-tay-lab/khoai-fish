@@ -1,8 +1,4 @@
-use super::{
-    circadian, physics,
-    types::*,
-    usage::{self, UsageScores},
-};
+use super::{circadian, physics, types::*, usage};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,9 +62,110 @@ struct FishResidence {
 struct PopulationState {
     fish: Vec<FishResidence>,
     #[serde(default)]
-    usage_scores: UsageScores,
-    #[serde(default)]
     last_visited_unix_secs: HashMap<String, u64>,
+    #[serde(default)]
+    visit_score: HashMap<String, VisitScore>,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct VisitScore {
+    score: f32,
+    updated_at: i64,
+}
+
+impl VisitScore {
+    fn at(self, now: i64) -> f32 {
+        self.score.max(0.0)
+            * 0.95_f32.powf(now.saturating_sub(self.updated_at).max(0) as f32 / 86400.0)
+    }
+}
+
+const MAX_CONTAINER_CAPACITY: usize = 64;
+
+struct MigrationModel {
+    scores: HashMap<String, VisitScore>,
+    last: HashMap<String, u64>,
+    identities: HashMap<PathBuf, String>,
+    window_classes: HashMap<u64, String>,
+    populations: HashMap<String, usize>,
+    window_populations: HashMap<u64, usize>,
+    positions: HashMap<PathBuf, (f32, f32)>,
+    root: PathBuf,
+    enabled: bool,
+    now: i64,
+}
+
+impl MigrationModel {
+    fn path_key(&self, path: &Path) -> String {
+        self.identities
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| usage::canonical_folder_id(path))
+    }
+
+    fn window_key(&self, pool: &WindowPool) -> String {
+        if pool.target_path == self.root {
+            self.window_classes
+                .get(&pool.window_id)
+                .map(|class| usage::app_key(class))
+                .unwrap_or_else(|| format!("app:window-{}", pool.window_id))
+        } else {
+            self.path_key(&pool.target_path)
+        }
+    }
+
+    fn path_count(&self, path: &Path) -> usize {
+        self.populations
+            .get(&self.path_key(path))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn window_count(&self, pool: &WindowPool) -> usize {
+        if pool.target_path == self.root {
+            self.window_populations
+                .get(&pool.window_id)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.path_count(&pool.target_path)
+        }
+    }
+
+    fn path_distance(&self, from: (f32, f32), path: &Path) -> f32 {
+        self.positions
+            .get(path)
+            .map_or(450.0, |point| (point.0 - from.0).hypot(point.1 - from.1))
+    }
+
+    fn select(&self, candidates: &[(String, f32, usize)], roll: f32) -> Option<usize> {
+        let mut visited: Vec<_> = candidates
+            .iter()
+            .filter_map(|(key, _, _)| self.last.get(key).map(|time| (key, *time)))
+            .collect();
+        visited.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        visited.dedup_by(|a, b| a.0 == b.0);
+        let evidence: Vec<_> = candidates
+            .iter()
+            .map(|(key, distance, count)| {
+                let rank = visited
+                    .iter()
+                    .position(|(visited_key, _)| *visited_key == key);
+                physics::PosteriorEvidence {
+                    visit_score: if self.enabled {
+                        self.scores.get(key).map_or(0.0, |score| score.at(self.now))
+                    } else {
+                        0.0
+                    },
+                    recency_rank: if self.enabled { rank } else { None },
+                    current_fish: *count,
+                    max_capacity: MAX_CONTAINER_CAPACITY,
+                    distance: *distance,
+                }
+            })
+            .collect();
+        physics::weighted_index(&physics::normalized_posteriors(&evidence), roll)
+    }
 }
 pub const STARRED_COLLECTION: &str = "starred:///";
 pub const RECENT_COLLECTION: &str = "recent:///";
@@ -96,10 +193,6 @@ pub fn dive_probability_for_dt(base: f32, depth: u32, active: bool, dt: f32) -> 
     }
 }
 
-fn portal_score(from: (f32, f32), to: (f32, f32), weight: f32) -> f32 {
-    (to.0 - from.0).hypot(to.1 - from.1) / weight
-}
-
 fn segment_hits_circle(from: (f32, f32), to: (f32, f32), center: (f32, f32), radius: f32) -> bool {
     let vx = to.0 - from.0;
     let vy = to.1 - from.1;
@@ -117,7 +210,7 @@ fn open_window_gateway<'a>(
     from: (f32, f32),
     pools: &'a [WindowPool],
     visibility: &HashMap<u64, Vec<Rect>>,
-    weights: &HashMap<u64, f32>,
+    model: &MigrationModel,
     preferred_window: Option<u64>,
     roll: f32,
 ) -> Option<(&'a WindowPool, (f32, f32), (f32, f32))> {
@@ -159,59 +252,39 @@ fn open_window_gateway<'a>(
                 continue;
             }
             let distance = (from.0 - outside.0).hypot(from.1 - outside.1);
-            if distance <= 180.0
-                && nearest
-                    .as_ref()
-                    .is_none_or(|(_, _, best_distance)| distance < *best_distance)
+            if nearest
+                .as_ref()
+                .is_none_or(|(_, _, best_distance)| distance < *best_distance)
             {
                 nearest = Some((inside, outside, distance));
             }
         }
         if let Some((inside, outside, distance)) = nearest {
-            let weight =
-                weights.get(&pool.window_id).copied().unwrap_or(1.0) / (1.0 + distance / 100.0);
-            candidates.push((pool, inside, outside, weight));
+            candidates.push((pool, inside, outside, distance));
         }
     }
     if let Some(window_id) = preferred_window {
-        if let Some((pool, inside, outside, _)) = candidates
-            .iter()
-            .find(|candidate| candidate.0.window_id == window_id)
-        {
+        if let Some((pool, inside, outside, _)) = candidates.iter().find(|candidate| {
+            candidate.0.window_id == window_id
+                && model.window_count(candidate.0) < MAX_CONTAINER_CAPACITY
+        }) {
             return Some((pool, *inside, *outside));
         }
     }
-    let weights: Vec<_> = candidates.iter().map(|candidate| candidate.3).collect();
-    let index = physics::weighted_index(&weights, roll)?;
+    let evidence: Vec<_> = candidates
+        .iter()
+        .map(|(pool, _, _, distance)| (model.window_key(pool), *distance, model.window_count(pool)))
+        .collect();
+    let index = model.select(&evidence, roll)?;
     let (pool, inside, outside, _) = candidates[index];
     Some((pool, inside, outside))
 }
 
-#[cfg(test)]
-fn choose_weighted_child(
-    parent: &Path,
-    folders: &HashSet<PathBuf>,
-    weights: &HashMap<PathBuf, f32>,
-    roll: f32,
-) -> Option<PathBuf> {
-    let candidates: Vec<_> = folders.iter().cloned().collect();
-    choose_weighted_child_with_bonus(parent, &candidates, weights, 1., roll)
-}
-
-fn folder_weight(path: &Path, weights: &HashMap<PathBuf, f32>, preferred_bonus: f32) -> f32 {
-    let weight = weights.get(path).copied().unwrap_or(1.);
-    if weight > 1. {
-        weight * preferred_bonus
-    } else {
-        weight
-    }
-}
-
-fn choose_weighted_child_with_bonus(
+fn choose_child_posterior(
     parent: &Path,
     candidates: &[PathBuf],
-    weights: &HashMap<PathBuf, f32>,
-    preferred_bonus: f32,
+    model: &MigrationModel,
+    from: (f32, f32),
     roll: f32,
 ) -> Option<PathBuf> {
     let mut children: Vec<_> = candidates
@@ -219,19 +292,16 @@ fn choose_weighted_child_with_bonus(
         .filter(|path| is_visible_child(parent, path))
         .collect();
     children.sort();
-    let total: f32 = children
+    let evidence: Vec<_> = children
         .iter()
-        .map(|path| folder_weight(path, weights, preferred_bonus))
-        .sum();
-    let mut draw = roll * total;
-    for path in children {
-        let weight = folder_weight(path, weights, preferred_bonus);
-        if draw < weight {
-            return Some(path.clone());
-        }
-        draw -= weight;
-    }
-    None
+        .map(|path| {
+            let distance = model.path_distance(from, path);
+            (model.path_key(path), distance, model.path_count(path))
+        })
+        .collect();
+    model
+        .select(&evidence, roll)
+        .map(|index| children[index].clone())
 }
 
 fn is_visible_child(parent: &Path, path: &Path) -> bool {
@@ -245,42 +315,32 @@ fn has_visible_child(parent: &Path, candidates: &[PathBuf]) -> bool {
     candidates.iter().any(|path| is_visible_child(parent, path))
 }
 
-#[cfg(test)]
-fn choose_weighted_target(
+fn choose_target_posterior(
     targets: &[PathBuf],
-    weights: &HashMap<PathBuf, f32>,
+    model: &MigrationModel,
+    from: (f32, f32),
     roll: f32,
 ) -> Option<PathBuf> {
-    choose_weighted_target_with_bonus(targets, weights, 1., roll)
-}
-
-fn choose_weighted_target_with_bonus(
-    targets: &[PathBuf],
-    weights: &HashMap<PathBuf, f32>,
-    preferred_bonus: f32,
-    roll: f32,
-) -> Option<PathBuf> {
-    let total: f32 = targets
+    let evidence: Vec<_> = targets
         .iter()
-        .map(|target| folder_weight(target, weights, preferred_bonus))
-        .sum();
-    let mut draw = roll * total;
-    for target in targets {
-        let weight = folder_weight(target, weights, preferred_bonus);
-        if draw < weight {
-            return Some(target.clone());
-        }
-        draw -= weight;
-    }
-    None
+        .map(|target| {
+            (
+                model.path_key(target),
+                model.path_distance(from, target),
+                model.path_count(target),
+            )
+        })
+        .collect();
+    model
+        .select(&evidence, roll)
+        .map(|index| targets[index].clone())
 }
 
 fn choose_visible_portal<'a>(
     portals: &'a [Portal],
     regions: &[Rect],
     from: (f32, f32),
-    weights: &HashMap<PathBuf, f32>,
-    preferred_bonus: f32,
+    model: &MigrationModel,
     selected: Option<&Path>,
     roll: f32,
 ) -> Option<&'a Portal> {
@@ -292,19 +352,103 @@ fn choose_visible_portal<'a>(
         })
         .collect();
     if let Some(path) = selected {
-        if let Some(portal) = candidates.iter().find(|portal| portal.target == path) {
+        if let Some(portal) = candidates.iter().find(|portal| {
+            portal.target == path && model.path_count(&portal.target) < MAX_CONTAINER_CAPACITY
+        }) {
             return Some(portal);
         }
     }
-    let draws: Vec<_> = candidates
+    let evidence: Vec<_> = candidates
         .iter()
         .map(|portal| {
             let center = portal.bounds.center();
             let distance = (center.0 - from.0).hypot(center.1 - from.1);
-            folder_weight(&portal.target, weights, preferred_bonus) / (1.0 + distance / 250.0)
+            (
+                model.path_key(&portal.target),
+                distance,
+                model.path_count(&portal.target),
+            )
         })
         .collect();
-    physics::weighted_index(&draws, roll).map(|index| candidates[index])
+    model.select(&evidence, roll).map(|index| candidates[index])
+}
+
+enum DesktopDestination<'a> {
+    Portal(&'a Portal),
+    Window(&'a WindowPool, (f32, f32), (f32, f32)),
+}
+
+fn choose_desktop_destination<'a>(
+    from: (f32, f32),
+    portals: &'a [Portal],
+    pools: &'a [WindowPool],
+    visibility: &HashMap<u64, Vec<Rect>>,
+    model: &MigrationModel,
+    selected_portal: Option<&Path>,
+    selected_window: Option<u64>,
+    roll: f32,
+) -> Option<DesktopDestination<'a>> {
+    let mut destinations = Vec::new();
+    let mut evidence = Vec::new();
+    for portal in portals {
+        let center = portal.bounds.center();
+        if !visibility.get(&0).is_some_and(|regions| {
+            regions
+                .iter()
+                .any(|region| covers(*region, center.0, center.1))
+        }) || pools.iter().any(|pool| {
+            pool.target_path == portal.target
+                && open_window_gateway(
+                    from,
+                    std::slice::from_ref(pool),
+                    visibility,
+                    model,
+                    None,
+                    0.0,
+                )
+                .is_some()
+        }) {
+            continue;
+        }
+        evidence.push((
+            model.path_key(&portal.target),
+            (center.0 - from.0).hypot(center.1 - from.1),
+            model.path_count(&portal.target),
+        ));
+        destinations.push(DesktopDestination::Portal(portal));
+    }
+    for pool in pools.iter().filter(|pool| pool.window_id != 0) {
+        if let Some((_, inside, outside)) = open_window_gateway(
+            from,
+            std::slice::from_ref(pool),
+            visibility,
+            model,
+            None,
+            0.0,
+        ) {
+            evidence.push((
+                model.window_key(pool),
+                (outside.0 - from.0).hypot(outside.1 - from.1),
+                model.window_count(pool),
+            ));
+            destinations.push(DesktopDestination::Window(pool, inside, outside));
+        }
+    }
+    if let Some(index) = destinations.iter().position(|target| match target {
+        DesktopDestination::Portal(portal) => {
+            selected_portal == Some(portal.target.as_path())
+                && model.path_count(&portal.target) < MAX_CONTAINER_CAPACITY
+        }
+        DesktopDestination::Window(pool, _, _) => {
+            selected_window == Some(pool.window_id)
+                && model.window_count(pool) < MAX_CONTAINER_CAPACITY
+        }
+    }) {
+        return Some(destinations.swap_remove(index));
+    }
+    model
+        .select(&evidence, roll)
+        .map(|index| destinations.swap_remove(index))
 }
 
 fn desktop_portals(
@@ -580,14 +724,11 @@ pub struct World {
     pub portals: HashMap<u64, Vec<Portal>>,
     desktop_icon_positions: HashMap<PathBuf, (i32, i32)>,
     preferred_weights: HashMap<PathBuf, f32>,
-    migration_weights: HashMap<PathBuf, f32>,
     window_classes: HashMap<u64, String>,
-    window_weights: HashMap<u64, f32>,
     gateway_targets: HashMap<usize, u64>,
     portal_targets: HashMap<usize, PathBuf>,
-    last_weight_refresh: i64,
-    usage_scores: UsageScores,
     last_visited_unix_secs: HashMap<String, u64>,
+    visit_score: HashMap<String, VisitScore>,
     folder_identities: HashMap<PathBuf, String>,
     explicit_folder_identities: HashMap<PathBuf, String>,
     folder_representatives: HashMap<String, PathBuf>,
@@ -758,14 +899,11 @@ impl World {
             portals: HashMap::new(),
             desktop_icon_positions: HashMap::new(),
             preferred_weights: HashMap::new(),
-            migration_weights: HashMap::new(),
             window_classes: HashMap::new(),
-            window_weights: HashMap::new(),
             gateway_targets: HashMap::new(),
             portal_targets: HashMap::new(),
-            last_weight_refresh: 0,
-            usage_scores: UsageScores::default(),
             last_visited_unix_secs: HashMap::new(),
+            visit_score: HashMap::new(),
             folder_identities: HashMap::from([(
                 desktop.clone(),
                 usage::canonical_folder_id(&desktop),
@@ -795,11 +933,10 @@ impl World {
         let Ok(state) = serde_json::from_slice::<PopulationState>(&bytes) else {
             return Ok(false);
         };
-        self.usage_scores = state.usage_scores.clone();
         self.last_visited_unix_secs = state.last_visited_unix_secs.clone();
-        self.usage_scores.prune(now_epoch());
+        self.visit_score = state.visit_score.clone();
         self.usage_dirty = false;
-        self.refresh_migration_weights();
+        self.refresh_visit_scores();
         if state.fish.len() != self.fish.len()
             || state
                 .fish
@@ -937,7 +1074,6 @@ impl World {
     }
 
     pub fn save_state(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        self.usage_scores.prune(now_epoch());
         let state = self.population_state();
         let bytes = serde_json::to_vec(&state)?;
         Self::write_state_bytes_atomic(path, &bytes)?;
@@ -969,8 +1105,8 @@ impl World {
                     screen_y: fish.screen_y.is_finite().then_some(fish.screen_y),
                 })
                 .collect(),
-            usage_scores: self.usage_scores.clone(),
             last_visited_unix_secs: self.last_visited_unix_secs.clone(),
+            visit_score: self.visit_score.clone(),
         }
     }
 
@@ -1026,57 +1162,86 @@ impl World {
         _ignored_keywords: &[String],
     ) {
         self.prioritize_frequent_targets = prioritize_frequent_targets;
-        self.refresh_migration_weights();
+        self.refresh_visit_scores();
     }
 
     pub fn inherit_usage(&mut self, old: &Self) {
-        self.usage_scores = old.usage_scores.clone();
         self.last_visited_unix_secs = old.last_visited_unix_secs.clone();
+        self.visit_score = old.visit_score.clone();
         self.folder_identities = old.folder_identities.clone();
         self.explicit_folder_identities = old.explicit_folder_identities.clone();
         self.folder_representatives = old.folder_representatives.clone();
         self.usage_dirty = true;
-        self.refresh_migration_weights();
+        self.refresh_visit_scores();
     }
 
     pub fn set_window_classes(&mut self, classes: HashMap<u64, String>) {
         if self.window_classes != classes {
             self.window_classes = classes;
-            self.refresh_migration_weights();
+            self.refresh_visit_scores();
         }
     }
 
     pub fn record_app_usage(&mut self, class: &str, now: i64) {
-        if usage::record_visit(
-            &mut self.last_visited_unix_secs,
-            usage::app_key(class),
-            now.max(0) as u64,
-        ) {
-            self.usage_dirty = true;
-        }
-        if self.usage_scores.record(usage::app_key(class), now, 1.0) {
-            self.usage_dirty = true;
-            if now.saturating_sub(self.last_weight_refresh) >= 5 {
-                self.refresh_migration_weights();
-            }
-        }
+        self.record_visit_score(usage::app_key(class), now);
     }
 
     pub fn record_folder_usage(&mut self, path: &Path, now: i64) {
         let id = self.folder_id(path);
-        if usage::record_visit(&mut self.last_visited_unix_secs, id, now.max(0) as u64) {
-            self.usage_dirty = true;
-        }
-        if self.usage_scores.record(usage::folder_key(path), now, 1.0) {
-            self.usage_dirty = true;
-            if now.saturating_sub(self.last_weight_refresh) >= 5 {
-                self.refresh_migration_weights();
-            }
-        }
+        self.record_visit_score(id, now);
     }
 
-    pub fn refresh_usage_weights(&mut self) {
-        self.refresh_migration_weights();
+    fn record_visit_score(&mut self, key: String, now: i64) {
+        if key.ends_with(':') {
+            return;
+        }
+        let score = self
+            .visit_score
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+            .at(now);
+        self.visit_score.insert(
+            key.clone(),
+            VisitScore {
+                score: score + 1.0,
+                updated_at: now,
+            },
+        );
+        self.last_visited_unix_secs.insert(key, now.max(0) as u64);
+        self.usage_dirty = true;
+    }
+
+    fn migration_model(&self) -> MigrationModel {
+        let mut populations = HashMap::new();
+        let mut window_populations = HashMap::new();
+        let mut positions: HashMap<PathBuf, (f32, f32)> = HashMap::new();
+        for portal in self.portals.get(&0).into_iter().flatten() {
+            positions.insert(portal.target.clone(), portal.bounds.center());
+        }
+        for (path, &(x, y)) in &self.desktop_icon_positions {
+            positions
+                .entry(path.clone())
+                .or_insert((x as f32, y as f32));
+        }
+        for fish in &self.fish {
+            *populations
+                .entry(self.folder_id(&fish.current_container))
+                .or_insert(0) += 1;
+            *window_populations.entry(fish.owner_window_id).or_insert(0) += 1;
+        }
+        MigrationModel {
+            scores: self.visit_score.clone(),
+            last: self.last_visited_unix_secs.clone(),
+            identities: self.folder_identities.clone(),
+            window_classes: self.window_classes.clone(),
+            populations,
+            window_populations,
+            positions,
+            root: self.pools[0].target_path.clone(),
+            enabled: self.prioritize_frequent_targets,
+            now: now_epoch(),
+        }
     }
 
     fn folder_id(&self, path: &Path) -> String {
@@ -1092,7 +1257,7 @@ impl World {
         }
         self.explicit_folder_identities = identities;
         self.rebuild_folder_identities();
-        self.refresh_migration_weights();
+        self.refresh_visit_scores();
         self.rebuild_portals();
     }
 
@@ -1168,39 +1333,9 @@ impl World {
         }
     }
 
-    fn refresh_migration_weights(&mut self) {
-        let now = now_epoch().max(0) as u64;
-        self.last_weight_refresh = now as i64;
-        self.migration_weights.clear();
-        for path in &self.containers {
-            let id = self.folder_id(path);
-            let weight = if self.prioritize_frequent_targets {
-                usage::recency_weight(self.last_visited_unix_secs.get(&id).copied(), now)
-            } else {
-                1.0
-            };
-            self.migration_weights.insert(path.clone(), weight);
-        }
-        self.window_weights.clear();
-        let root = &self.pools[0].target_path;
-        for pool in self.pools.iter().skip(1) {
-            let class = self
-                .window_classes
-                .get(&pool.window_id)
-                .map(String::as_str)
-                .unwrap_or("");
-            let id = if pool.target_path == *root {
-                usage::app_key(class)
-            } else {
-                self.folder_id(&pool.target_path)
-            };
-            let weight = if self.prioritize_frequent_targets {
-                usage::recency_weight(self.last_visited_unix_secs.get(&id).copied(), now)
-            } else {
-                1.0
-            };
-            self.window_weights.insert(pool.window_id, weight);
-        }
+    pub fn refresh_visit_scores(&mut self) {
+        let now = now_epoch();
+        self.visit_score.retain(|_, score| score.at(now) >= 0.02);
     }
 
     pub fn set_preferred_folders(&mut self, bookmarks: &[PathBuf], starred: &[PathBuf]) {
@@ -1213,7 +1348,7 @@ impl World {
         }
         if self.preferred_weights != weights {
             self.preferred_weights = weights;
-            self.refresh_migration_weights();
+            self.refresh_visit_scores();
             self.rebuild_portals();
         }
     }
@@ -1252,7 +1387,7 @@ impl World {
             let previous = self.folder_identities.clone();
             self.rebuild_folder_identities();
             if self.folder_identities != previous {
-                self.refresh_migration_weights();
+                self.refresh_visit_scores();
                 self.rebuild_portals();
             }
             return;
@@ -1279,7 +1414,7 @@ impl World {
         }
         self.containers = paths;
         self.rebuild_folder_identities();
-        self.refresh_migration_weights();
+        self.refresh_visit_scores();
         let tracked: HashSet<_> = self
             .containers
             .iter()
@@ -1444,7 +1579,7 @@ impl World {
         });
         self.pools.truncate(1);
         self.pools.append(&mut pools);
-        self.refresh_migration_weights();
+        self.refresh_visit_scores();
         self.rebuild_visibility();
         self.rebuild_portals();
         self.normalize_fish_aliases();
@@ -2006,6 +2141,7 @@ impl World {
         } else {
             Vec::new()
         };
+        let model = self.migration_model();
         for index in due {
             let path = self.fish[index].current_container.clone();
             let fish = &self.fish[index];
@@ -2015,7 +2151,6 @@ impl World {
                 .find(|species| species.id == fish.species_id)
                 .unwrap();
             let active = circadian::is_species_active(species, hour);
-            let preferred_bonus = physics::behavior_profile(species.behavior).preferred_weight;
             let target = if path == root {
                 let chance = if active {
                     physics::ACTIVE_DESKTOP_ENTRY_PROBABILITY
@@ -2024,10 +2159,10 @@ impl World {
                 };
                 (rng.gen::<f32>() < chance)
                     .then(|| {
-                        choose_weighted_target_with_bonus(
+                        choose_target_posterior(
                             &closed_portals,
-                            &self.migration_weights,
-                            preferred_bonus,
+                            &model,
+                            (fish.screen_x, fish.screen_y),
                             rng.gen(),
                         )
                     })
@@ -2060,11 +2195,11 @@ impl World {
                         self.home_directory.as_deref(),
                         self.virtual_home.is_some(),
                     )),
-                    HabitatGoal::DiveToChild if has_children => choose_weighted_child_with_bonus(
+                    HabitatGoal::DiveToChild if has_children => choose_child_posterior(
                         &path,
                         &self.containers,
-                        &self.migration_weights,
-                        preferred_bonus,
+                        &model,
+                        (fish.screen_x, fish.screen_y),
                         rng.gen(),
                     ),
                     _ => None,
@@ -2212,6 +2347,7 @@ impl World {
         let home = self.home_directory.as_deref();
         let home_portal = self.virtual_home.is_some();
         let peers = self.fish.clone();
+        let model = self.migration_model();
         let identities = &self.folder_identities;
         let identity = |path: &Path| {
             identities
@@ -2240,7 +2376,6 @@ impl World {
                 f.state = FishState::SwimIdle;
             }
             let s = self.species.iter().find(|s| s.id == f.species_id).unwrap();
-            let profile = physics::behavior_profile(s.behavior);
             let active = circadian::is_species_active(s, hour);
             let count = populations
                 .get(&identity(&f.current_container))
@@ -2292,11 +2427,11 @@ impl World {
                     && f.habitat_goal == HabitatGoal::DiveToChild
                     && f.depth < MAX_CONTAINER_DEPTH
                 {
-                    if let Some(child) = choose_weighted_child_with_bonus(
+                    if let Some(child) = choose_child_posterior(
                         &f.current_container,
                         &self.containers,
-                        &self.migration_weights,
-                        profile.preferred_weight,
+                        &model,
+                        (f.screen_x, f.screen_y),
                         rng.gen(),
                     ) {
                         Self::move_to_with_home(f, &child, &self.pools, &root, home);
@@ -2310,7 +2445,26 @@ impl World {
             } else {
                 fish_bounds(f, &self.pools, &self.offscreen)
             };
-            let portal_target = if f.habitat_goal == HabitatGoal::DiveToChild {
+            let desktop_target = if f.depth == 0 && f.habitat_goal == HabitatGoal::DiveToChild {
+                Some(choose_desktop_destination(
+                    (f.screen_x, f.screen_y),
+                    self.portals.get(&0).map(Vec::as_slice).unwrap_or(&[]),
+                    &self.pools,
+                    &self.visibility,
+                    &model,
+                    self.portal_targets.get(&f.id).map(PathBuf::as_path),
+                    self.gateway_targets.get(&f.id).copied(),
+                    rng.gen(),
+                ))
+            } else {
+                None
+            };
+            let portal_target = if let Some(destination) = &desktop_target {
+                match destination {
+                    Some(DesktopDestination::Portal(portal)) => Some(*portal),
+                    _ => None,
+                }
+            } else if f.habitat_goal == HabitatGoal::DiveToChild {
                 self.portals
                     .get(&f.owner_window_id)
                     .zip(self.visibility.get(&f.owner_window_id))
@@ -2319,8 +2473,7 @@ impl World {
                             portals,
                             regions,
                             (f.screen_x, f.screen_y),
-                            &self.migration_weights,
-                            profile.preferred_weight,
+                            &model,
                             self.portal_targets.get(&f.id).map(PathBuf::as_path),
                             rng.gen(),
                         )
@@ -2333,22 +2486,17 @@ impl World {
             } else {
                 self.portal_targets.remove(&f.id);
             }
-            let gateway = if f.depth == 0 && f.habitat_goal == HabitatGoal::DiveToChild {
-                let gateway = open_window_gateway(
-                    (f.screen_x, f.screen_y),
-                    &self.pools,
-                    &self.visibility,
-                    &self.window_weights,
-                    self.gateway_targets.get(&f.id).copied(),
-                    rng.gen(),
-                );
-                if let Some((pool, _, _)) = gateway {
-                    self.gateway_targets.insert(f.id, pool.window_id);
+            let gateway = match desktop_target {
+                Some(Some(DesktopDestination::Window(pool, inside, outside))) => {
+                    Some((pool, inside, outside))
                 }
-                gateway
-            } else {
-                None
+                _ => None,
             };
+            if let Some((pool, _, _)) = gateway {
+                self.gateway_targets.insert(f.id, pool.window_id);
+            } else {
+                self.gateway_targets.remove(&f.id);
+            }
             if f.habitat_goal == HabitatGoal::AscendToDesktop
                 && f.owner_window_id != 0
                 && f.transition_cooldown == 0.
@@ -2363,38 +2511,14 @@ impl World {
                 } else if f.habitat_goal == HabitatGoal::DiveToChild && f.owner_window_id == 0 {
                     let icon = portal_target.map(|portal| {
                         let center = portal.bounds.center();
-                        let weight = folder_weight(
-                            &portal.target,
-                            &self.migration_weights,
-                            profile.preferred_weight,
-                        );
-                        (center.0, center.1, weight.max(1.))
+                        (center.0, center.1, 1.0)
                     });
-                    let window = gateway.map(|(pool, inside, _)| {
-                        (
-                            inside.0,
-                            inside.1,
-                            2.0 * self
-                                .window_weights
-                                .get(&pool.window_id)
-                                .copied()
-                                .unwrap_or(1.0)
-                                .max(1.),
-                        )
-                    });
-                    icon.into_iter().chain(window).min_by(|a, b| {
-                        portal_score((f.screen_x, f.screen_y), (a.0, a.1), a.2)
-                            .total_cmp(&portal_score((f.screen_x, f.screen_y), (b.0, b.1), b.2))
-                    })
+                    let window = gateway.map(|(_, inside, _)| (inside.0, inside.1, 1.0));
+                    icon.or(window)
                 } else if f.habitat_goal == HabitatGoal::DiveToChild {
                     portal_target.map(|portal| {
                         let center = portal.bounds.center();
-                        let weight = folder_weight(
-                            &portal.target,
-                            &self.migration_weights,
-                            profile.preferred_weight,
-                        );
-                        (center.0, center.1, weight.max(1.))
+                        (center.0, center.1, 1.0)
                     })
                 } else if s.behavior == BehaviorArchetype::BottomDweller
                     && f.habitat_goal == HabitatGoal::Stay
@@ -2523,6 +2647,8 @@ impl World {
             if f.transition_cooldown == 0. && exposed {
                 if let Some(portal) = portal.filter(|p| {
                     f.habitat_goal == HabitatGoal::DiveToChild
+                        && portal_target.is_some_and(|target| target.target == p.target)
+                        && model.path_count(&p.target) < MAX_CONTAINER_CAPACITY
                         && f.last_portal.as_ref() != Some(&p.target)
                 }) {
                     if f.depth < MAX_CONTAINER_DEPTH
@@ -2532,11 +2658,7 @@ impl World {
                                     self.config.base_dive_probability.max(0.85)
                                 } else {
                                     self.config.base_dive_probability
-                                } * folder_weight(
-                                    &portal.target,
-                                    &self.migration_weights,
-                                    profile.preferred_weight,
-                                ),
+                                },
                                 f.depth,
                                 active,
                                 dt,
@@ -2667,7 +2789,7 @@ mod tests {
             folder.to_str().unwrap()
         );
         assert!(saved["fish"][0]["screen_x"].is_number());
-        assert!(saved["usage_scores"]["entries"]["app:code"]["score"].is_number());
+        assert!(saved["visit_score"]["app:code"]["score"].is_number());
         assert!(saved["last_visited_unix_secs"]["app:code"].is_u64());
         let mut unscanned = make_world();
         assert!(unscanned.restore_state(&state_path).unwrap());
@@ -2675,7 +2797,7 @@ mod tests {
         let mut restored = make_world();
         restored.set_containers(vec![folder.clone()]);
         assert!(restored.restore_state(&state_path).unwrap());
-        assert!(restored.usage_scores.score("app:code", usage::unix_time()) > 0.0);
+        assert!(restored.visit_score["app:code"].at(usage::unix_time()) > 0.0);
         assert!(restored.last_visited_unix_secs.contains_key("app:code"));
         assert_eq!(restored.fish[0].current_container, folder);
         assert_eq!(restored.fish[0].depth, 1);
@@ -2875,70 +2997,50 @@ mod tests {
         assert!(w.fish[0].vy <= 0.);
     }
     #[test]
-    fn preferred_portals_outweigh_nearer_ordinary_folders() {
-        let mut w = world();
-        let bookmark = PathBuf::from("/Desktop/bookmark");
-        let starred = PathBuf::from("/Desktop/starred");
-        w.set_preferred_folders(&[bookmark.clone(), starred.clone()], &[starred.clone()]);
-        w.set_containers(vec![
-            "/Desktop/ordinary".into(),
-            bookmark.clone(),
-            starred.clone(),
-        ]);
-        assert_eq!(w.preferred_weights[&bookmark], 4.);
-        assert_eq!(w.preferred_weights[&starred], 5.);
-        assert_eq!(
-            w.preferred_weights.get(Path::new("/Desktop/ordinary")),
-            None
-        );
-        assert!(portal_score((0., 0.), (100., 0.), 4.) < portal_score((0., 0.), (40., 0.), 1.));
-        assert!(portal_score((0., 0.), (100., 0.), 5.) < portal_score((0., 0.), (100., 0.), 4.));
-        assert!(
-            dive_probability_for_dt(0.35 * 4., 1, true, 0.1)
-                > dive_probability_for_dt(0.35, 1, true, 0.1)
-        );
-        let parent = Path::new("/Desktop");
-        let folders = HashSet::from([
-            PathBuf::from("/Desktop/ordinary"),
-            bookmark.clone(),
-            starred.clone(),
-        ]);
-        let mut counts = HashMap::<PathBuf, usize>::new();
-        for index in 0..10_000 {
-            let child = choose_weighted_child(
-                parent,
-                &folders,
-                &w.preferred_weights,
-                (index as f32 + 0.5) / 10_000.,
-            )
-            .unwrap();
-            *counts.entry(child).or_default() += 1;
-        }
-        assert!((counts[&starred] as i32 - 5_000).abs() <= 1);
-        assert!((counts[&bookmark] as i32 - 4_000).abs() <= 1);
-        assert!((counts[Path::new("/Desktop/ordinary")] as i32 - 1_000).abs() <= 1);
-    }
-
-    #[test]
-    fn recent_visits_weight_folders_and_app_windows() {
+    fn visits_decay_and_raise_folder_and_window_posteriors() {
         let mut world = world();
-        let code = PathBuf::from("/Desktop/code");
+        let frequent = PathBuf::from("/Desktop/frequent");
         let ordinary = PathBuf::from("/Desktop/ordinary");
-        let ignored = PathBuf::from("/Desktop/cache");
-        world.set_containers(vec![code.clone(), ordinary.clone(), ignored.clone()]);
-        world.set_usage_rules(true, &[], &[]);
-        let ordinary_before = world.migration_weights[&ordinary];
-        world.record_folder_usage(&ordinary, usage::unix_time() - 600);
-        world.refresh_usage_weights();
-        assert!(world.migration_weights[&ordinary] > ordinary_before);
-        world.record_folder_usage(&code, usage::unix_time());
-        world.refresh_usage_weights();
-        assert!(world.migration_weights[&code] > world.migration_weights[&ordinary]);
-        assert!(world.migration_weights[&ignored] < world.migration_weights[&ordinary]);
+        world.set_containers(vec![frequent.clone(), ordinary.clone()]);
+        let now = usage::unix_time();
+        world.record_folder_usage(&ordinary, now - 3600);
+        for offset in 0..5 {
+            world.record_folder_usage(&frequent, now - 4 + offset);
+        }
+        let model = world.migration_model();
+        let evidence = vec![
+            (model.path_key(&ordinary), 100.0, 0),
+            (model.path_key(&frequent), 100.0, 0),
+        ];
+        let ordinary_score = model.scores[&evidence[0].0].at(now);
+        let frequent_score = model.scores[&evidence[1].0].at(now);
+        assert!(frequent_score > ordinary_score);
+        assert!(
+            (VisitScore {
+                score: 1.0,
+                updated_at: now - 86400
+            }
+            .at(now)
+                - 0.95)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(model.select(&evidence, 0.5), Some(1));
+        assert_eq!(
+            model.select(
+                &[
+                    (evidence[0].0.clone(), 100.0, MAX_CONTAINER_CAPACITY),
+                    evidence[1].clone()
+                ],
+                0.0
+            ),
+            Some(1)
+        );
+
         world.sync_pools(
             vec![WindowPool {
                 window_id: 9,
-                target_path: PathBuf::from("/Desktop"),
+                target_path: "/Desktop".into(),
                 bounds: Rect {
                     x: 200,
                     y: 100,
@@ -2950,14 +3052,11 @@ mod tests {
             world.pools[0].bounds,
         );
         world.set_window_classes(HashMap::from([(9, "code".into())]));
-        world.record_app_usage("code", usage::unix_time());
-        world.refresh_usage_weights();
-        assert!(world.window_weights[&9] > world.migration_weights[&ordinary]);
-        world.set_usage_rules(false, &[], &[]);
-        assert_eq!(
-            world.migration_weights[&code],
-            world.migration_weights[&ordinary]
-        );
+        world.record_app_usage("code", now);
+        let model = world.migration_model();
+        assert!(model
+            .scores
+            .contains_key(&model.window_key(&world.pools[1])));
     }
 
     #[test]
@@ -3041,7 +3140,7 @@ mod tests {
     }
 
     #[test]
-    fn open_window_gateway_uses_weights_and_keeps_a_chosen_target() {
+    fn open_window_gateway_uses_posterior_and_keeps_a_chosen_target() {
         let pools = vec![
             WindowPool {
                 window_id: 1,
@@ -3079,23 +3178,32 @@ mod tests {
             (1, vec![pools[0].bounds]),
             (2, vec![pools[1].bounds]),
         ]);
-        let weights = HashMap::from([(1, 1.0), (2, 9.0)]);
+        let mut model = world().migration_model();
+        let frequent = model.window_key(&pools[1]);
+        model.scores.insert(
+            frequent.clone(),
+            VisitScore {
+                score: 9.0,
+                updated_at: model.now,
+            },
+        );
+        model.last.insert(frequent, model.now as u64);
         assert_eq!(
-            open_window_gateway((220.0, 150.0), &pools, &visibility, &weights, None, 0.05)
+            open_window_gateway((220.0, 150.0), &pools, &visibility, &model, None, 0.0)
                 .unwrap()
                 .0
                 .window_id,
             1
         );
         assert_eq!(
-            open_window_gateway((220.0, 150.0), &pools, &visibility, &weights, None, 0.5)
+            open_window_gateway((220.0, 150.0), &pools, &visibility, &model, None, 0.5)
                 .unwrap()
                 .0
                 .window_id,
             2
         );
         assert_eq!(
-            open_window_gateway((220.0, 150.0), &pools, &visibility, &weights, Some(1), 0.5)
+            open_window_gateway((220.0, 150.0), &pools, &visibility, &model, Some(1), 0.5)
                 .unwrap()
                 .0
                 .window_id,
@@ -3104,7 +3212,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_portal_selection_uses_weights_and_keeps_a_chosen_target() {
+    fn visible_portal_selection_uses_posterior_and_keeps_a_chosen_target() {
         let portals = vec![
             Portal {
                 target: "/Desktop/ordinary".into(),
@@ -3131,27 +3239,113 @@ mod tests {
             w: 1000,
             h: 700,
         }];
-        let weights = HashMap::from([
-            (portals[0].target.clone(), 1.0),
-            (portals[1].target.clone(), 9.0),
-        ]);
+        let mut model = world().migration_model();
+        let frequent = model.path_key(&portals[1].target);
+        model.scores.insert(
+            frequent.clone(),
+            VisitScore {
+                score: 9.0,
+                updated_at: model.now,
+            },
+        );
+        model.last.insert(frequent, model.now as u64);
         let select = |selected: Option<&Path>, roll| {
-            choose_visible_portal(
-                &portals,
-                &regions,
-                (200.0, 120.0),
-                &weights,
-                1.0,
-                selected,
+            choose_visible_portal(&portals, &regions, (200.0, 120.0), &model, selected, roll)
+                .unwrap()
+                .target
+                .clone()
+        };
+        assert_eq!(select(None, 0.0), portals[0].target);
+        assert_eq!(select(None, 0.5), portals[1].target);
+        assert_eq!(select(Some(&portals[0].target), 0.5), portals[0].target);
+    }
+
+    #[test]
+    fn desktop_folders_and_app_windows_share_one_posterior() {
+        let portal = Portal {
+            target: "/Desktop/ordinary".into(),
+            bounds: Rect {
+                x: 130,
+                y: 130,
+                w: 40,
+                h: 40,
+            },
+        };
+        let pool = WindowPool {
+            window_id: 9,
+            target_path: "/Desktop".into(),
+            bounds: Rect {
+                x: 300,
+                y: 100,
+                w: 100,
+                h: 100,
+            },
+            is_minimized: false,
+        };
+        let visibility = HashMap::from([
+            (
+                0,
+                vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1000,
+                    h: 700,
+                }],
+            ),
+            (9, vec![pool.bounds]),
+        ]);
+        let mut model = world().migration_model();
+        model.window_classes.insert(9, "code".into());
+        model.scores.insert(
+            "app:code".into(),
+            VisitScore {
+                score: 10.0,
+                updated_at: model.now,
+            },
+        );
+        model.last.insert("app:code".into(), model.now as u64);
+        let select = |model: &MigrationModel, roll| {
+            choose_desktop_destination(
+                (225.0, 150.0),
+                std::slice::from_ref(&portal),
+                std::slice::from_ref(&pool),
+                &visibility,
+                model,
+                None,
+                None,
                 roll,
             )
             .unwrap()
-            .target
-            .clone()
         };
-        assert_eq!(select(None, 0.05), portals[0].target);
-        assert_eq!(select(None, 0.5), portals[1].target);
-        assert_eq!(select(Some(&portals[0].target), 0.5), portals[0].target);
+        assert!(matches!(select(&model, 0.0), DesktopDestination::Portal(_)));
+        assert!(matches!(
+            select(&model, 0.5),
+            DesktopDestination::Window(..)
+        ));
+        let distant = WindowPool {
+            window_id: 10,
+            target_path: "/Desktop".into(),
+            bounds: Rect {
+                x: 700,
+                y: 100,
+                w: 100,
+                h: 100,
+            },
+            is_minimized: false,
+        };
+        let mut distant_visibility = visibility.clone();
+        distant_visibility.insert(10, vec![distant.bounds]);
+        assert!(open_window_gateway(
+            (225.0, 150.0),
+            std::slice::from_ref(&distant),
+            &distant_visibility,
+            &model,
+            None,
+            0.5
+        )
+        .is_some());
+        model.window_populations.insert(9, MAX_CONTAINER_CAPACITY);
+        assert!(matches!(select(&model, 0.9), DesktopDestination::Portal(_)));
     }
 
     #[test]
@@ -3380,28 +3574,29 @@ mod tests {
     }
 
     #[test]
-    fn desktop_script_portals_use_bookmark_and_star_weights() {
+    fn desktop_script_samples_from_folder_posterior() {
+        let mut world = world();
         let ordinary = PathBuf::from("/Desktop/ordinary");
-        let bookmark = PathBuf::from("/Desktop/bookmark");
-        let starred = PathBuf::from("/Desktop/starred");
-        let targets = [ordinary.clone(), bookmark.clone(), starred.clone()];
-        let weights = HashMap::from([(bookmark.clone(), 4.), (starred.clone(), 5.)]);
-        assert_eq!(
-            choose_weighted_target(&targets, &weights, 0.05),
-            Some(ordinary)
-        );
-        assert_eq!(
-            choose_weighted_target_with_bonus(&targets, &weights, 2., 0.08),
-            Some(bookmark.clone())
-        );
-        assert_eq!(
-            choose_weighted_target(&targets, &weights, 0.2),
-            Some(bookmark)
-        );
-        assert_eq!(
-            choose_weighted_target(&targets, &weights, 0.7),
-            Some(starred)
-        );
+        let frequent = PathBuf::from("/Desktop/frequent");
+        world.set_containers(vec![ordinary.clone(), frequent.clone()]);
+        let now = usage::unix_time();
+        for offset in 0..5 {
+            world.record_folder_usage(&frequent, now - 4 + offset);
+        }
+        let model = world.migration_model();
+        let targets = [ordinary.clone(), frequent.clone()];
+        let mut selections = [0, 0];
+        for index in 0..1000 {
+            let selected = choose_target_posterior(
+                &targets,
+                &model,
+                (0.0, 0.0),
+                (index as f32 + 0.5) / 1000.0,
+            )
+            .unwrap();
+            selections[usize::from(selected == frequent)] += 1;
+        }
+        assert!(selections[1] > selections[0]);
     }
 
     #[test]
