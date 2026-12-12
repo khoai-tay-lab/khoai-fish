@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::config::{AllowedAppClass, WindowMode};
 use crate::core::types::{Fish, Species};
 use crate::core::world::{
     intersection, ScreenWindow, MAX_CONTAINER_DEPTH, RECENT_COLLECTION, STARRED_COLLECTION,
@@ -649,6 +650,7 @@ pub struct LinuxOverlay {
     directories: Vec<PathBuf>,
     files: Vec<PathBuf>,
     virtual_home: Option<PathBuf>,
+    allowed_app_classes: Vec<AllowedAppClass>,
     red_mask: u32,
     green_mask: u32,
     blue_mask: u32,
@@ -989,6 +991,7 @@ impl LinuxOverlay {
             directories: Vec::new(),
             files: Vec::new(),
             virtual_home: None,
+            allowed_app_classes: Vec::new(),
             red_mask,
             green_mask,
             blue_mask,
@@ -1137,10 +1140,26 @@ impl LinuxOverlay {
                 }
                 let role = roles.as_bytes().get(index).copied().unwrap_or(b'B');
                 let color = match role {
-                    b'T' => 0x98000000 | species.color,
-                    b'A' => 0xff000000 | species.accent_color.unwrap_or(species.color),
-                    b'E' => 0xff000000 | species.eye_color.unwrap_or(0xffffff),
-                    _ => 0xff000000 | species.color,
+                    b'T' => species
+                        .tail_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0x98000000 | species.color),
+                    b'A' => species
+                        .accent_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0xff000000 | species.accent_color.unwrap_or(species.color)),
+                    b'E' => species
+                        .head_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0xff000000 | species.eye_color.unwrap_or(0xffffff)),
+                    _ => species
+                        .body_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0xff000000 | species.color),
                 };
                 if let Some(item) = self.procedural_placement(
                     fish.screen_x + dx,
@@ -1932,6 +1951,11 @@ impl LinuxOverlay {
         self.debug_portals = None;
     }
 
+    pub fn set_allowed_app_classes(&mut self, classes: &[AllowedAppClass]) {
+        self.allowed_app_classes = classes.to_vec();
+        self.window_dirty = true;
+    }
+
     fn debug_window(
         &self,
         candidate: StackedClient,
@@ -2240,8 +2264,37 @@ impl LinuxOverlay {
         };
         // EWMH defines an unset window type as NORMAL, including Electron clients.
         let is_normal = types.is_empty() || types.contains(&self.window_atoms.normal);
-        if is_desktop || !is_normal || !is_file_manager(&class) {
+        if is_desktop || !is_normal {
             return Ok(Some((visible, None)));
+        }
+        if !is_file_manager(&class) {
+            let mode = self
+                .allowed_app_classes
+                .iter()
+                .find(|app| class_matches(&class, &[app.class.as_str()]))
+                .map(|app| app.mode);
+            let bounds = match mode {
+                Some(WindowMode::FullWindow) => Some(client),
+                Some(WindowMode::TitlebarOnly) => {
+                    let height = extents.get(2).copied().unwrap_or(32).clamp(1, 64);
+                    Some(Rect {
+                        x: outer.x,
+                        y: outer.y,
+                        w: outer.w,
+                        h: height,
+                    })
+                }
+                None => None,
+            };
+            let pool = bounds
+                .filter(|bounds| bounds.w > 0 && bounds.h > 0)
+                .map(|bounds| WindowPool {
+                    window_id: id.into(),
+                    target_path: desktop.to_path_buf(),
+                    bounds,
+                    is_minimized: false,
+                });
+            return Ok(Some((visible, pool)));
         }
         let nautilus = class_matches(&class, &["nautilus", "org.gnome.nautilus"]);
         let home = self

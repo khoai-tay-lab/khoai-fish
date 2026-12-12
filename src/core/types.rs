@@ -1,7 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BehaviorArchetype {
     Schooling,
     GracefulCruiser,
@@ -16,7 +16,7 @@ impl Default for BehaviorArchetype {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpriteRow {
     pub offset: i8,
     pub glyphs: String,
@@ -67,7 +67,7 @@ impl Rect {
         )
     }
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Species {
     pub id: usize,
     pub name: String,
@@ -90,6 +90,14 @@ pub struct Species {
     pub active_start_hour: u32,
     pub active_end_hour: u32,
     pub color: u32,
+    #[serde(default)]
+    pub head_rgba: Option<[u8; 4]>,
+    #[serde(default)]
+    pub body_rgba: Option<[u8; 4]>,
+    #[serde(default)]
+    pub tail_rgba: Option<[u8; 4]>,
+    #[serde(default)]
+    pub accent_rgba: Option<[u8; 4]>,
 }
 #[derive(Debug, Clone)]
 pub struct Fish {
@@ -153,13 +161,13 @@ pub struct Config {
 impl Config {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(1..=120).contains(&self.fps)
-            || !(50..=100).contains(&self.total_fish)
+            || !(1..=1000).contains(&self.total_fish)
             || !self.cursor_flee_radius.is_finite()
             || self.cursor_flee_radius < 0.
             || !(0.0..=1.0).contains(&self.base_dive_probability)
             || self.desktop_path.is_empty()
         {
-            return Err("Invalid configuration: fps 1..120, fish 50..100, nonnegative radius, probability 0..1 required");
+            return Err("Invalid configuration: fps 1..120, fish 1..1000, nonnegative radius, probability 0..1 required");
         }
         Ok(())
     }

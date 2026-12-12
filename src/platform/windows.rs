@@ -7,8 +7,9 @@ pub struct WindowsOverlay {
 }
 impl WindowsOverlay {
     pub fn new() -> Result<Self> {
-        let config: crate::core::types::Config =
-            serde_json::from_str(include_str!("../../assets/config.json"))?;
+        let path = crate::core::config::config_path()?;
+        let app_config = crate::core::config::load_or_create(&path)?;
+        let (config, _, _) = app_config.runtime();
         config.validate()?;
         Err("Windows overlay is not implemented yet".into())
     }
