@@ -1,18 +1,20 @@
 <div align="center">
 
 <pre align="center">
-+----------------------------+
-|         khoai-fish         |
-+----------------------------+
+ _  __ _                 _       __ _     _
+| |/ /| |__   ___   __ _(_)     / _(_)___| |__
+| ' / | '_ \ / _ \ / _` | |____| |_| / __| '_ \    ◢◈▶
+| . \ | | | | (_) | (_| | |____|  _| \__ \ | | |
+|_|\_\|_| |_|\___/ \__,_|_|    |_| |_|___/_| |_|
 </pre>
 
 <p><strong>An ultra-lightweight desktop aquarium overlay and folder ecosystem for Linux and Windows.</strong></p>
 
 <p>
-  <a href="https://github.com/khoai-tay-lab/khoai-fish/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/khoai-tay-lab/khoai-fish?style=flat-square"></a>
-  <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?style=flat-square">
-  <a href="https://github.com/khoai-tay-lab/khoai-fish/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/khoai-tay-lab/khoai-fish?style=flat-square"></a>
-  <img alt="Platform: Linux X11 | Windows" src="https://img.shields.io/badge/platform-Linux%20X11%20%7C%20Windows-305a78?style=flat-square">
+  <a href="https://github.com/khoai-tay-lab/khoai-fish/releases"><img alt="Version: v0.1.0" src="https://img.shields.io/badge/version-v0.1.0-blue?style=flat-square"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
+  <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-blue?style=flat-square">
+  <img alt="Platform: Linux X11 | Windows" src="https://img.shields.io/badge/platform-Linux%20X11%20%7C%20Windows-blue?style=flat-square">
 </p>
 
 <p>
