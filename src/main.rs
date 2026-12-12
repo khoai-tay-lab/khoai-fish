@@ -720,6 +720,7 @@ fn run() -> platform::Result<()> {
     run_daemon(daemon_args)
 }
 fn main() {
+    khoai_fish::core::world::World::mark_process_start();
     #[cfg(target_os = "windows")]
     platform::windows::set_process_dpi_awareness();
     if let Err(e) = run() {

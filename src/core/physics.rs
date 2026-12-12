@@ -66,6 +66,35 @@ pub fn habitat_posteriors(candidates: &[PosteriorEvidence], active: bool) -> Vec
         .collect()
 }
 
+pub fn local_folder_posteriors(children: &[PosteriorEvidence]) -> Vec<f32> {
+    let weights: Vec<f32> = children
+        .iter()
+        .map(|child| {
+            let capacity = if child.max_capacity == 0 {
+                0.0
+            } else {
+                (1.0 - child.current_fish as f32 / child.max_capacity as f32).max(0.0)
+            };
+            let recency = child
+                .recency_rank
+                .map_or(0.25, |rank| (0.60 - rank as f32 * 0.05).max(0.25));
+            capacity * recency
+        })
+        .collect();
+    let child_total: f32 = weights.iter().sum();
+    let normalizer = if child_total > 0.0 { 1.0 } else { 0.70 };
+    std::iter::once(0.45 / normalizer)
+        .chain(std::iter::once(0.25 / normalizer))
+        .chain(weights.into_iter().map(|weight| {
+            if child_total > 0.0 {
+                0.30 * weight / child_total
+            } else {
+                0.0
+            }
+        }))
+        .collect()
+}
+
 pub fn weighted_index(weights: &[f32], roll: f32) -> Option<usize> {
     let total: f32 = weights
         .iter()
@@ -646,6 +675,39 @@ mod tests {
         assert!((active[0] - 0.90).abs() < 1e-6);
         assert!((inactive[0] - 0.10).abs() < 1e-6);
         assert_eq!(habitat_posteriors(&[], false), vec![1.0]);
+    }
+
+    #[test]
+    fn local_folder_posterior_reserves_thirty_percent_for_available_children() {
+        let children = [
+            PosteriorEvidence {
+                visit_score: 0.0,
+                recency_rank: None,
+                current_fish: 0,
+                max_capacity: 10,
+                distance: 900.0,
+            },
+            PosteriorEvidence {
+                visit_score: 0.0,
+                recency_rank: Some(0),
+                current_fish: 10,
+                max_capacity: 10,
+                distance: 10.0,
+            },
+        ];
+        let posterior = local_folder_posteriors(&children);
+        assert!((posterior.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert_eq!(posterior[0], 0.45);
+        assert_eq!(posterior[1], 0.25);
+        assert!((posterior[2] - 0.30).abs() < 1e-6);
+        assert_eq!(posterior[3], 0.0);
+        let entries = (0..10_000)
+            .filter(|index| {
+                weighted_index(&posterior, (*index as f32 + 0.5) / 10_000.0)
+                    .is_some_and(|choice| choice >= 2)
+            })
+            .count();
+        assert!((2_500..=3_500).contains(&entries));
     }
 
     #[test]

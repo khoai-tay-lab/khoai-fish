@@ -6,8 +6,11 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -181,6 +184,14 @@ impl MigrationModel {
         )
         .unwrap_or(0)
     }
+
+    fn select_local_folder(&self, children: &[(String, f32, usize)], roll: f32) -> usize {
+        physics::weighted_index(
+            &physics::local_folder_posteriors(&self.evidence(children)),
+            roll,
+        )
+        .unwrap_or(0)
+    }
 }
 pub const STARRED_COLLECTION: &str = "starred:///";
 pub const RECENT_COLLECTION: &str = "recent:///";
@@ -188,6 +199,13 @@ const FEEDING_IDLE_SECONDS: f32 = 1.8;
 const FOOD_CLICK_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_FOOD_BURST: usize = 5;
 const MAX_FOOD_PELLETS: usize = 100;
+const STARTUP_WARMUP: f32 = 60.0;
+const WARMUP_DECISION_INTERVAL: f32 = 12.0;
+
+struct DecisionSchedule {
+    due: Vec<bool>,
+    local: Vec<bool>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Portal {
@@ -703,6 +721,7 @@ pub struct World {
     explicit_folder_identities: HashMap<PathBuf, String>,
     folder_representatives: HashMap<String, PathBuf>,
     activity_initialized: bool,
+    startup_elapsed: f32,
     usage_dirty: bool,
     prioritize_frequent_targets: bool,
     virtual_home: Option<PathBuf>,
@@ -716,6 +735,10 @@ pub struct World {
     saved_positions: Vec<(f32, f32)>,
 }
 impl World {
+    pub fn mark_process_start() {
+        PROCESS_START.get_or_init(Instant::now);
+    }
+
     pub fn new(
         config: Config,
         species: Vec<Species>,
@@ -777,6 +800,14 @@ impl World {
         {
             return Err("At least one non-predator species is required".into());
         }
+        let startup_elapsed = PROCESS_START
+            .get()
+            .map_or(0.0, |start| start.elapsed().as_secs_f32());
+        let initial_interval = if startup_elapsed < STARTUP_WARMUP {
+            WARMUP_DECISION_INTERVAL
+        } else {
+            circadian::HABITAT_DECISION_INTERVAL
+        };
         let mut rng = rand::thread_rng();
         let mut predators = 0;
         let fish = (0..config.total_fish)
@@ -820,7 +851,7 @@ impl World {
                     dormant: false,
                     transition_cooldown: 0.,
                     last_portal: None,
-                    decision_timer: rng.gen_range(0.0..circadian::HABITAT_DECISION_INTERVAL),
+                    decision_timer: rng.gen_range(0.0..initial_interval),
                     dwell_timer: rng.gen_range(180.0..420.0),
                     facing_left: false,
                     visual_phase: rng.gen_range(0.0..std::f32::consts::TAU),
@@ -874,6 +905,7 @@ impl World {
             explicit_folder_identities: HashMap::new(),
             folder_representatives: HashMap::new(),
             activity_initialized: false,
+            startup_elapsed,
             usage_dirty: false,
             prioritize_frequent_targets: true,
             virtual_home: None,
@@ -1948,7 +1980,7 @@ impl World {
         &mut self,
         dt: f32,
         hour: u32,
-        decisions: &[bool],
+        decisions: &DecisionSchedule,
         rng: &mut impl Rng,
     ) {
         let root = self.pools[0].target_path.clone();
@@ -2101,7 +2133,7 @@ impl World {
             .fish
             .iter()
             .enumerate()
-            .filter_map(|(index, fish)| (decisions[index] && fish.dormant).then_some(index))
+            .filter_map(|(index, fish)| (decisions.due[index] && fish.dormant).then_some(index))
             .collect();
         if due.is_empty() {
             return;
@@ -2141,8 +2173,15 @@ impl World {
                     )
                 })
                 .collect();
-            let choice = model.select_habitat(&evidence, active, rng.gen());
-            let target = if choice == 0 {
+            let local_choice = decisions.local[index] && path != root;
+            let choice = if local_choice {
+                model.select_local_folder(&evidence[1..], rng.gen())
+            } else {
+                model.select_habitat(&evidence, active, rng.gen())
+            };
+            let target = if local_choice && choice == 1 {
+                path.clone()
+            } else if choice == 0 {
                 if path == root {
                     root.clone()
                 } else {
@@ -2178,7 +2217,7 @@ impl World {
                 );
             }
             fish.state = FishState::SwimIdle;
-            fish.habitat_goal = if choice == 0 && fish.depth > 0 {
+            fish.habitat_goal = if choice == 0 && fish.depth > 0 && !local_choice {
                 HabitatGoal::AscendToDesktop
             } else {
                 HabitatGoal::Stay
@@ -2211,8 +2250,24 @@ impl World {
         self.step_with_rng(dt, hour, cursor, &mut rand::thread_rng());
     }
 
-    fn schedule_bayesian_decisions(&mut self, dt: f32, hour: u32, rng: &mut impl Rng) -> Vec<bool> {
+    fn schedule_bayesian_decisions(
+        &mut self,
+        dt: f32,
+        hour: u32,
+        rng: &mut impl Rng,
+    ) -> DecisionSchedule {
+        self.startup_elapsed = PROCESS_START.get().map_or_else(
+            || self.startup_elapsed + dt.max(0.0),
+            |start| start.elapsed().as_secs_f32(),
+        );
+        let warming = self.startup_elapsed < STARTUP_WARMUP;
+        let interval = if warming {
+            WARMUP_DECISION_INTERVAL
+        } else {
+            circadian::HABITAT_DECISION_INTERVAL
+        };
         let mut due = vec![false; self.fish.len()];
+        let mut local = vec![false; self.fish.len()];
         for (index, fish) in self.fish.iter_mut().enumerate() {
             let active = self
                 .species
@@ -2223,27 +2278,28 @@ impl World {
             fish.was_active = active;
             fish.decision_timer += dt.max(0.0);
             fish.dwell_timer -= dt.max(0.0);
-            if (boundary
-                || fish.decision_timer >= circadian::HABITAT_DECISION_INTERVAL
-                || fish.dwell_timer <= 0.0)
+            if (boundary || fish.decision_timer >= interval || fish.dwell_timer <= 0.0)
                 && fish.decision_delay.is_none()
             {
-                fish.decision_delay = Some(rng.gen_range(0.0..3.0));
+                fish.decision_delay = Some(rng.gen_range(0.0..if warming { 2.0 } else { 3.0 }));
             }
             if let Some(delay) = fish.decision_delay.as_mut() {
                 *delay -= dt.max(0.0);
                 if *delay <= 0.0 {
                     due[index] = true;
+                    local[index] = fish.dwell_timer <= 0.0 && !active && !boundary;
                     fish.decision_delay = None;
-                    if fish.decision_timer >= circadian::HABITAT_DECISION_INTERVAL {
-                        fish.decision_timer %= circadian::HABITAT_DECISION_INTERVAL;
+                    if fish.decision_timer >= interval {
+                        fish.decision_timer %= interval;
                     }
-                    fish.dwell_timer = rng.gen_range(180.0..420.0);
+                    if fish.dwell_timer <= 0.0 {
+                        fish.dwell_timer = rng.gen_range(180.0..420.0);
+                    }
                 }
             }
         }
         self.activity_initialized = true;
-        due
+        DecisionSchedule { due, local }
     }
 
     fn step_with_rng(&mut self, dt: f32, hour: u32, cursor: (f32, f32), rng: &mut impl Rng) {
@@ -2284,7 +2340,7 @@ impl World {
                 .find(|species| species.id == f.species_id)
                 .unwrap();
             let active = circadian::is_species_active(s, hour);
-            let decision_due = decisions[index];
+            let decision_due = decisions.due[index];
             if decision_due {
                 self.gateway_targets.remove(&f.id);
                 self.portal_targets.remove(&f.id);
@@ -2366,9 +2422,20 @@ impl World {
                             (model.path_key(path), *distance, model.path_count(path))
                         })
                         .collect();
-                    let choice = model.select_habitat(&evidence, active, rng.gen());
+                    let local_choice = decisions.local[index] && !active;
+                    let choice = if local_choice {
+                        model.select_local_folder(&evidence[1..], rng.gen())
+                    } else {
+                        model.select_habitat(&evidence, active, rng.gen())
+                    };
                     if choice == 0 {
-                        f.habitat_goal = HabitatGoal::AscendToDesktop;
+                        f.habitat_goal = if local_choice {
+                            HabitatGoal::ExitToParent
+                        } else {
+                            HabitatGoal::AscendToDesktop
+                        };
+                    } else if local_choice && choice == 1 {
+                        f.habitat_goal = HabitatGoal::Stay;
                     } else if candidates[choice - 1].0 == f.current_container {
                         f.habitat_goal = HabitatGoal::Stay;
                     } else {
@@ -2383,10 +2450,7 @@ impl World {
                 self.portal_targets.remove(&f.id);
             }
             if f.dormant {
-                if f.habitat_goal == HabitatGoal::AscendToDesktop
-                    && f.depth > 0
-                    && f.transition_cooldown == 0.
-                {
+                if f.habitat_goal.is_exit() && f.depth > 0 && f.transition_cooldown == 0. {
                     let child = f.current_container.clone();
                     let parent = container_parent(&f.current_container, &root, home, home_portal);
                     if parent == f.current_container {
@@ -2394,7 +2458,7 @@ impl World {
                     }
                     Self::move_to_with_home(f, &parent, &self.pools, &root, home);
                     Self::emerge_at_parent_portal(f, &child, &self.portals);
-                    if f.depth == 0 {
+                    if f.depth == 0 || f.habitat_goal == HabitatGoal::ExitToParent {
                         f.habitat_goal = HabitatGoal::Stay;
                     }
                 } else if decision_due
@@ -2470,52 +2534,51 @@ impl World {
             } else {
                 self.gateway_targets.remove(&f.id);
             }
-            if f.habitat_goal == HabitatGoal::AscendToDesktop
+            if f.habitat_goal.is_exit()
                 && f.owner_window_id != 0
                 && f.transition_cooldown == 0.
                 && f.state != FishState::Evacuate
             {
                 physics::steer_to_exit(f, tank_bounds, dt);
             }
-            let attraction =
-                if f.habitat_goal == HabitatGoal::AscendToDesktop && f.owner_window_id != 0 {
-                    let (x, y) = physics::exit_target(f, tank_bounds);
-                    Some((x, y, 1.))
-                } else if f.habitat_goal == HabitatGoal::DiveToChild && f.owner_window_id == 0 {
-                    let icon = portal_target.map(|portal| {
-                        let center = portal.bounds.center();
-                        (center.0, center.1, 1.0)
-                    });
-                    let window = gateway.map(|(_, inside, _)| (inside.0, inside.1, 1.0));
-                    icon.or(window)
-                } else if f.habitat_goal == HabitatGoal::DiveToChild {
-                    portal_target.map(|portal| {
-                        let center = portal.bounds.center();
-                        (center.0, center.1, 1.0)
+            let attraction = if f.habitat_goal.is_exit() && f.owner_window_id != 0 {
+                let (x, y) = physics::exit_target(f, tank_bounds);
+                Some((x, y, 1.))
+            } else if f.habitat_goal == HabitatGoal::DiveToChild && f.owner_window_id == 0 {
+                let icon = portal_target.map(|portal| {
+                    let center = portal.bounds.center();
+                    (center.0, center.1, 1.0)
+                });
+                let window = gateway.map(|(_, inside, _)| (inside.0, inside.1, 1.0));
+                icon.or(window)
+            } else if f.habitat_goal == HabitatGoal::DiveToChild {
+                portal_target.map(|portal| {
+                    let center = portal.bounds.center();
+                    (center.0, center.1, 1.0)
+                })
+            } else if s.behavior == BehaviorArchetype::BottomDweller
+                && f.habitat_goal == HabitatGoal::Stay
+            {
+                self.portals
+                    .get(&f.owner_window_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|portal| {
+                        (
+                            portal.bounds.center().0,
+                            (portal.bounds.y + portal.bounds.h + 8) as f32,
+                        )
                     })
-                } else if s.behavior == BehaviorArchetype::BottomDweller
-                    && f.habitat_goal == HabitatGoal::Stay
-                {
-                    self.portals
-                        .get(&f.owner_window_id)
-                        .into_iter()
-                        .flatten()
-                        .map(|portal| {
-                            (
-                                portal.bounds.center().0,
-                                (portal.bounds.y + portal.bounds.h + 8) as f32,
-                            )
-                        })
-                        .min_by(|a, b| {
-                            (a.0 - f.screen_x)
-                                .hypot(a.1 - f.screen_y)
-                                .total_cmp(&(b.0 - f.screen_x).hypot(b.1 - f.screen_y))
-                        })
-                        .filter(|&(x, y)| (x - f.screen_x).hypot(y - f.screen_y) < 150.)
-                        .map(|(x, y)| (x, y, 0.18))
-                } else {
-                    None
-                };
+                    .min_by(|a, b| {
+                        (a.0 - f.screen_x)
+                            .hypot(a.1 - f.screen_y)
+                            .total_cmp(&(b.0 - f.screen_x).hypot(b.1 - f.screen_y))
+                    })
+                    .filter(|&(x, y)| (x - f.screen_x).hypot(y - f.screen_y) < 150.)
+                    .map(|(x, y)| (x, y, 0.18))
+            } else {
+                None
+            };
             let connected = physics::connected_windows(f.owner_window_id, &self.pools);
             let focused_cursor = match self.active_interaction_target {
                 Some(InteractionTarget::Desktop) if f.depth == 0 && f.owner_window_id == 0 => {
@@ -2637,7 +2700,7 @@ impl World {
                         continue;
                     }
                 }
-                if f.habitat_goal == HabitatGoal::AscendToDesktop
+                if f.habitat_goal.is_exit()
                     && f.owner_window_id != 0
                     && physics::at_exit(f, tank_bounds)
                 {
@@ -2648,7 +2711,7 @@ impl World {
                     }
                     Self::move_to_with_home(f, &parent, &self.pools, &root, home);
                     Self::emerge_at_parent_portal(f, &child, &self.portals);
-                    if f.depth == 0 {
+                    if f.depth == 0 || f.habitat_goal == HabitatGoal::ExitToParent {
                         f.habitat_goal = HabitatGoal::Stay;
                     }
                     continue;
@@ -3091,14 +3154,98 @@ mod tests {
         world.fish[0].was_active = false;
         world.fish[0].decision_timer = 0.0;
         world.fish[0].dwell_timer = 100.0;
-        assert!(world.schedule_bayesian_decisions(0.1, 9, &mut StepRng::new(0, 0))[0]);
+        assert!(
+            world
+                .schedule_bayesian_decisions(0.1, 9, &mut StepRng::new(0, 0))
+                .due[0]
+        );
         assert!((world.fish[0].decision_timer - 0.1).abs() < 1e-5);
         world.fish[0].dwell_timer = 100.0;
-        assert!(world.schedule_bayesian_decisions(0.1, 17, &mut StepRng::new(0, 0))[0]);
+        assert!(
+            world
+                .schedule_bayesian_decisions(0.1, 17, &mut StepRng::new(0, 0))
+                .due[0]
+        );
         world.fish[0].decision_timer = 299.9;
-        assert!(world.schedule_bayesian_decisions(0.2, 17, &mut StepRng::new(0, 0))[0]);
+        assert!(
+            world
+                .schedule_bayesian_decisions(0.2, 17, &mut StepRng::new(0, 0))
+                .due[0]
+        );
         world.fish[0].dwell_timer = 0.1;
-        assert!(world.schedule_bayesian_decisions(0.2, 17, &mut StepRng::new(0, 0))[0]);
+        assert!(
+            world
+                .schedule_bayesian_decisions(0.2, 17, &mut StepRng::new(0, 0))
+                .due[0]
+        );
+    }
+
+    #[test]
+    fn startup_uses_twelve_second_decisions_then_five_minutes() {
+        use rand::rngs::mock::StepRng;
+        let mut world = world();
+        world.fish.truncate(1);
+        world.startup_elapsed = 0.0;
+        world.activity_initialized = true;
+        let species_id = world.fish[0].species_id;
+        let species = world
+            .species
+            .iter_mut()
+            .find(|species| species.id == species_id)
+            .unwrap();
+        species.active_start_hour = 9;
+        species.active_end_hour = 17;
+        let fish = &mut world.fish[0];
+        fish.was_active = false;
+        fish.decision_timer = 0.0;
+        fish.dwell_timer = 400.0;
+        let mut rng = StepRng::new(0, 0);
+        assert!(!world.schedule_bayesian_decisions(11.9, 23, &mut rng).due[0]);
+        assert!(world.schedule_bayesian_decisions(0.2, 23, &mut rng).due[0]);
+        world.startup_elapsed = 59.7;
+        world.fish[0].decision_timer = 11.9;
+        assert!(world.schedule_bayesian_decisions(0.2, 23, &mut rng).due[0]);
+        assert!(!world.schedule_bayesian_decisions(0.2, 23, &mut rng).due[0]);
+        assert!(!world.schedule_bayesian_decisions(12.0, 23, &mut rng).due[0]);
+        world.fish[0].decision_timer = 299.9;
+        assert!(world.schedule_bayesian_decisions(0.2, 23, &mut rng).due[0]);
+        assert!(world.startup_elapsed >= STARTUP_WARMUP);
+    }
+
+    #[test]
+    fn expired_folder_dwell_selects_local_children_outside_active_hours() {
+        use rand::rngs::mock::StepRng;
+        let mut world = world();
+        world.fish.truncate(1);
+        let parent = PathBuf::from("/Desktop/parent");
+        let child = parent.join("child");
+        world.set_containers(vec![parent.clone(), child.clone()]);
+        world.activity_initialized = true;
+        let species_id = world.fish[0].species_id;
+        let species = world
+            .species
+            .iter_mut()
+            .find(|species| species.id == species_id)
+            .unwrap();
+        species.active_start_hour = 9;
+        species.active_end_hour = 17;
+        let fish = &mut world.fish[0];
+        fish.current_container = parent;
+        fish.depth = 1;
+        fish.owner_window_id = u64::MAX;
+        fish.dormant = true;
+        fish.was_active = false;
+        fish.dwell_timer = 0.0;
+        let schedule = world.schedule_bayesian_decisions(0.1, 23, &mut StepRng::new(0, 0));
+        assert!(schedule.due[0] && schedule.local[0]);
+        let model = world.migration_model();
+        let evidence = vec![(model.path_key(&child), 0.0, model.path_count(&child))];
+        let entries = (0..10_000)
+            .filter(|index| {
+                model.select_local_folder(&evidence, (*index as f32 + 0.5) / 10_000.0) == 2
+            })
+            .count();
+        assert!((2_500..=3_500).contains(&entries));
     }
 
     #[test]
@@ -3464,6 +3611,7 @@ mod tests {
             fish.decision_timer = 0.;
             fish.habitat_goal = HabitatGoal::Stay;
         }
+        world.startup_elapsed = STARTUP_WARMUP;
         world
     }
     #[test]
@@ -3979,10 +4127,10 @@ mod tests {
         assert_eq!(w.portals[&0], first);
         for d in 0..=4 {
             assert!(
-                (encounter_probability(0.4, d, true) - 0.4 * 0.5_f32.powi(d as i32)).abs() < 1e-6
+                (encounter_probability(0.4, d, true) - 0.4 * 0.85_f32.powi(d as i32)).abs() < 1e-6
             );
             assert!(
-                (encounter_probability(0.4, d, false) - 0.8 * 0.5_f32.powi(d as i32)).abs() < 1e-6
+                (encounter_probability(0.4, d, false) - 0.8 * 0.85_f32.powi(d as i32)).abs() < 1e-6
             );
         }
         assert_eq!(encounter_probability(0.8, 0, false), 1.);
@@ -4031,7 +4179,7 @@ mod tests {
         assert!((dive_probability_for_dt(0.4, 0, true, 1.) - 0.4).abs() < 1e-6);
         let frame = dive_probability_for_dt(0.4, 0, true, 1. / 30.);
         assert!((1. - (1. - frame).powi(30) - 0.4).abs() < 1e-5);
-        assert!((dive_probability_for_dt(0.4, 1, false, 1.) - 0.4).abs() < 1e-6);
+        assert!((dive_probability_for_dt(0.4, 1, false, 1.) - 0.68).abs() < 1e-6);
     }
 
     #[test]

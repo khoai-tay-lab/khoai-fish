@@ -51,7 +51,14 @@ pub enum FishState {
 pub enum HabitatGoal {
     Stay,
     AscendToDesktop,
+    ExitToParent,
     DiveToChild,
+}
+
+impl HabitatGoal {
+    pub fn is_exit(self) -> bool {
+        matches!(self, Self::AscendToDesktop | Self::ExitToParent)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

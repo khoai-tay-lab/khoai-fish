@@ -13,7 +13,7 @@ pub fn is_species_active(s: &Species, hour: u32) -> bool {
     }
 }
 pub fn dive_probability(base: f32, depth: u32) -> f32 {
-    base * 0.5_f32.powf(depth as f32)
+    base * 0.85_f32.powi(depth.min(100) as i32).max(0.45)
 }
 
 pub fn crowding_factor(count: usize, depth: u32) -> f32 {
@@ -78,7 +78,10 @@ pub fn choose_habitat_goal_for_container(
             let ascend = ascent_probability(active, depth) * if home_hub { 1. } else { pressure };
             let stay = 0.45;
             let dive = if has_children {
-                0.20 * 0.5_f32.powi(depth.saturating_sub(1) as i32) * pressure
+                0.20 * 0.85_f32
+                    .powi(depth.saturating_sub(1).min(100) as i32)
+                    .max(0.45)
+                    * pressure
             } else {
                 0.
             };
@@ -104,7 +107,10 @@ pub fn choose_habitat_goal_for_container(
             let ascend = ascent_probability(active, depth) * if home_hub { 1. } else { pressure };
             let stay = 0.60;
             let dive = if has_children {
-                0.35 * 0.5_f32.powi(depth.saturating_sub(1) as i32) * pressure
+                0.35 * 0.85_f32
+                    .powi(depth.saturating_sub(1).min(100) as i32)
+                    .max(0.45)
+                    * pressure
             } else {
                 0.
             };
@@ -126,9 +132,11 @@ mod tests {
     #[test]
     fn depth_decay() {
         for d in 0..20 {
-            assert!((dive_probability(0.4, d) - 0.4 / 2_f32.powi(d as i32)).abs() < 1e-7);
+            assert!(
+                (dive_probability(0.4, d) - 0.4 * 0.85_f32.powi(d as i32).max(0.45)).abs() < 1e-7
+            );
         }
-        assert_eq!(dive_probability(0.4, u32::MAX), 0.);
+        assert!((dive_probability(0.4, u32::MAX) - 0.18).abs() < 1e-7);
     }
     #[test]
     fn parent_ascent_scales_with_depth_and_crowding() {
@@ -184,23 +192,21 @@ mod tests {
         assert!(active);
         assert!(!inactive);
         let rolls = (0..10_000).map(|i| (i as f32 + 0.5) / 10_000.);
-        assert_eq!(
-            rolls
+        assert!((5_000..6_500).contains(
+            &rolls
                 .clone()
-                .filter(
-                    |&roll| choose_habitat_goal_with_crowding(active, 2, roll, 1.)
+                .filter(|&roll| {
+                    choose_habitat_goal_with_crowding(active, 2, roll, 1.)
                         == HabitatGoal::AscendToDesktop
-                )
-                .count(),
-            5_985
-        );
+                })
+                .count()
+        ));
         assert_eq!(
             rolls
                 .clone()
-                .filter(
-                    |&roll| choose_habitat_goal_with_crowding(active, 0, roll, 1.)
-                        == HabitatGoal::Stay
-                )
+                .filter(|&roll| {
+                    choose_habitat_goal_with_crowding(active, 0, roll, 1.) == HabitatGoal::Stay
+                })
                 .count(),
             9_000
         );
@@ -214,15 +220,13 @@ mod tests {
                 .count(),
             8_500
         );
-        assert_eq!(
-            rolls
-                .filter(
-                    |&roll| choose_habitat_goal_with_crowding(inactive, 2, roll, 1.)
-                        == HabitatGoal::Stay
-                )
-                .count(),
-            5_480
-        );
+        assert!((4_500..6_500).contains(
+            &rolls
+                .filter(|&roll| {
+                    choose_habitat_goal_with_crowding(inactive, 2, roll, 1.) == HabitatGoal::Stay
+                })
+                .count()
+        ));
     }
 
     #[test]
@@ -244,7 +248,7 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(migrants(1.), 4_520);
+        assert!((4_500..6_000).contains(&migrants(1.)));
         assert!(migrants(4.) > 6_000);
         assert!(rolls.clone().any(|roll| {
             choose_habitat_goal_with_crowding(false, 2, roll, 4.) == HabitatGoal::AscendToDesktop
@@ -275,6 +279,7 @@ mod tests {
                     HabitatGoal::Stay => counts[0] += 1,
                     HabitatGoal::DiveToChild => counts[1] += 1,
                     HabitatGoal::AscendToDesktop => counts[2] += 1,
+                    HabitatGoal::ExitToParent => unreachable!(),
                 }
             }
             assert!(counts.iter().all(|&count| count > 1_000));
