@@ -7,8 +7,10 @@ use crate::core::{
 };
 use std::{
     collections::HashMap,
+    ffi::{c_void, OsStr, OsString},
     fs, io,
     mem::{size_of, zeroed},
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
@@ -17,10 +19,15 @@ use std::{
     },
     time::Instant,
 };
+use windows_sys::core::GUID;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, POINT, RECT, SIZE},
     Graphics::{Dwm::*, Gdi::*},
     System::{
+        Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, STGM_READ,
+        },
         Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory},
         LibraryLoader::GetModuleHandleW,
         Memory::{
@@ -34,6 +41,7 @@ use windows_sys::Win32::{
     UI::{
         Controls::{LVIR_BOUNDS, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW},
         Input::KeyboardAndMouse::*,
+        Shell::ShellLink,
         WindowsAndMessaging::*,
     },
 };
@@ -69,6 +77,191 @@ pub fn is_shell_container(path: &Path) -> bool {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+struct ComSession(bool);
+
+impl ComSession {
+    fn new() -> Option<Self> {
+        let result = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        if result >= 0 {
+            Some(Self(true))
+        } else if result == 0x80010106u32 as i32 {
+            Some(Self(false))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComSession {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[repr(C)]
+struct ShellLinkVtable {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_path: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32,
+}
+
+#[repr(C)]
+struct PersistFileVtable {
+    query_interface: *const c_void,
+    add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_class_id: *const c_void,
+    is_dirty: *const c_void,
+    load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
+}
+
+fn shortcut_directory(path: &Path, _com: &ComSession) -> Option<PathBuf> {
+    const SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    unsafe {
+        let mut link: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &ShellLink,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &SHELL_LINK_W,
+            &mut link,
+        ) < 0
+            || link.is_null()
+        {
+            return None;
+        }
+        let link_vtable = &**(link as *mut *const ShellLinkVtable);
+        let mut persist: *mut c_void = null_mut();
+        let mut target = None;
+        if (link_vtable.query_interface)(link, &PERSIST_FILE, &mut persist) >= 0
+            && !persist.is_null()
+        {
+            let persist_vtable = &**(persist as *mut *const PersistFileVtable);
+            if (persist_vtable.load)(persist, wide_path(path).as_ptr(), STGM_READ) >= 0 {
+                let mut buffer = [0u16; 260];
+                if (link_vtable.get_path)(
+                    link,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as i32,
+                    null_mut(),
+                    0,
+                ) >= 0
+                {
+                    let end = buffer
+                        .iter()
+                        .position(|&ch| ch == 0)
+                        .unwrap_or(buffer.len());
+                    if end > 0 {
+                        let resolved = PathBuf::from(OsString::from_wide(&buffer[..end]));
+                        if fs::metadata(&resolved).is_ok_and(|entry| entry.is_dir()) {
+                            target = Some(resolved);
+                        }
+                    }
+                }
+            }
+            (persist_vtable.release)(persist);
+        }
+        (link_vtable.release)(link);
+        target
+    }
+}
+
+fn public_desktop() -> Option<PathBuf> {
+    std::env::var_os("PUBLIC").map(|path| PathBuf::from(path).join("Desktop"))
+}
+
+fn is_shell_folder(label: &str) -> bool {
+    let profile_name = std::env::var_os("USERPROFILE")
+        .and_then(|path| PathBuf::from(path).file_name().map(OsStr::to_os_string));
+    [std::env::var_os("USERNAME"), profile_name]
+        .into_iter()
+        .flatten()
+        .any(|name| name.to_string_lossy().eq_ignore_ascii_case(label))
+        || [
+            "This PC",
+            "Computer",
+            "My Computer",
+            "Network",
+            "Recycle Bin",
+        ]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(label))
+}
+
+fn classified_icon_path(
+    desktop: &Path,
+    label: &str,
+    com: Option<&ComSession>,
+) -> Option<(PathBuf, bool)> {
+    if label.is_empty() || label == "." || label == ".." || label.contains(['/', '\\']) {
+        return None;
+    }
+    let public = public_desktop();
+    let visible_extension = Path::new(label)
+        .extension()
+        .and_then(|value| value.to_str());
+    if visible_extension
+        .is_some_and(|value| value.eq_ignore_ascii_case("lnk") || value.eq_ignore_ascii_case("url"))
+    {
+        for root in [Some(desktop), public.as_deref()].into_iter().flatten() {
+            let shortcut = root.join(label);
+            if shortcut.exists() {
+                if visible_extension.is_some_and(|value| value.eq_ignore_ascii_case("lnk"))
+                    && com.is_some_and(|session| shortcut_directory(&shortcut, session).is_some())
+                {
+                    return Some(if root == desktop {
+                        (shortcut, false)
+                    } else {
+                        (shell_container(desktop, label, 0), true)
+                    });
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    let roots = [Some(desktop), public.as_deref()];
+    for root in roots.into_iter().flatten() {
+        let path = root.join(label);
+        if fs::metadata(&path).is_ok_and(|entry| entry.is_dir()) {
+            return Some(if root == desktop {
+                (path, false)
+            } else {
+                (shell_container(desktop, label, 0), true)
+            });
+        }
+    }
+    if is_shell_folder(label) {
+        return Some((shell_container(desktop, label, 0), true));
+    }
+    for root in roots.into_iter().flatten() {
+        for extension in ["lnk", "url"] {
+            let shortcut = root.join(format!("{label}.{extension}"));
+            if shortcut.exists() {
+                if extension == "lnk"
+                    && com.is_some_and(|session| shortcut_directory(&shortcut, session).is_some())
+                {
+                    return Some(if root == desktop {
+                        (shortcut, false)
+                    } else {
+                        (shell_container(desktop, label, 0), true)
+                    });
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 fn last_error() -> Box<dyn std::error::Error> {
@@ -878,6 +1071,7 @@ impl WindowTracker for WindowsOverlay {
 pub fn scan_desktop(desktop: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut pending = vec![(desktop.to_path_buf(), 0u32)];
+    let com = ComSession::new();
     while let Some((directory, depth)) = pending.pop() {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
@@ -886,6 +1080,19 @@ pub fn scan_desktop(desktop: &Path) -> Result<Vec<PathBuf>> {
                 continue;
             }
             let path = entry.path();
+            if depth == 0 {
+                let extension = path.extension().and_then(|value| value.to_str());
+                if extension.is_some_and(|value| value.eq_ignore_ascii_case("url")) {
+                    continue;
+                }
+                if extension.is_some_and(|value| value.eq_ignore_ascii_case("lnk"))
+                    && !com
+                        .as_ref()
+                        .is_some_and(|session| shortcut_directory(&path, session).is_some())
+                {
+                    continue;
+                }
+            }
             found.push(path.clone());
             if found.len() >= 10_000 {
                 return Ok(found);
@@ -960,16 +1167,9 @@ fn desktop_list_view() -> Option<HWND> {
     None
 }
 
-pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
+pub fn desktop_icons(desktop: &Path, _paths: &[PathBuf]) -> DesktopIcons {
     let mut icons = DesktopIcons::default();
-    let mut names = HashMap::new();
-    for path in paths.iter().filter(|path| path.parent() == Some(desktop)) {
-        for name in [path.file_name(), path.file_stem()].into_iter().flatten() {
-            names
-                .entry(name.to_string_lossy().to_lowercase())
-                .or_insert_with(|| path.clone());
-        }
-    }
+    let com = ComSession::new();
     let Some(list) = desktop_list_view() else {
         return icons;
     };
@@ -1080,13 +1280,13 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
                 let mut item: LVITEMW = zeroed();
                 item.iItem = index as i32;
                 item.pszText = remote.add(512).cast();
-                item.cchTextMax = 256;
-                let empty = [0u16; 256];
+                item.cchTextMax = 260;
+                let empty = [0u16; 260];
                 if WriteProcessMemory(
                     process,
                     remote.add(512),
                     empty.as_ptr().cast(),
-                    size_of::<[u16; 256]>(),
+                    size_of::<[u16; 260]>(),
                     null_mut(),
                 ) == 0
                 {
@@ -1113,13 +1313,13 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
                     &mut text_length,
                 ) != 0
                     && text_length > 0;
-                let mut name = [0u16; 256];
+                let mut name = [0u16; 260];
                 let name_read = text_available
                     && ReadProcessMemory(
                         process,
                         remote.add(512),
                         name.as_mut_ptr().cast(),
-                        size_of::<[u16; 256]>(),
+                        size_of::<[u16; 260]>(),
                         null_mut(),
                     ) != 0;
                 let label = if name_read {
@@ -1131,16 +1331,15 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
                 } else {
                     String::new()
                 };
-                let path = if let Some(path) = names.get(&label.to_lowercase()) {
-                    path.clone()
-                } else {
-                    let path = shell_container(desktop, &label, index);
-                    icons.virtual_paths.push(path.clone());
-                    path
+                let Some((path, virtual_path)) =
+                    classified_icon_path(desktop, &label, com.as_ref())
+                else {
+                    continue;
                 };
-                if !label.is_empty() {
-                    icons.labels.insert(label.to_lowercase(), path.clone());
+                if virtual_path {
+                    icons.virtual_paths.push(path.clone());
                 }
+                icons.labels.insert(label.to_lowercase(), path.clone());
                 icons
                     .positions
                     .insert(path, (rect.x + rect.w / 2, rect.y + rect.h / 2));

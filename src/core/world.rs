@@ -827,7 +827,21 @@ impl World {
                 .screen_x
                 .zip(saved.screen_y)
                 .filter(|(x, y)| x.is_finite() && y.is_finite());
-            let valid = saved.current_container == root || saved.current_container.exists();
+            #[cfg(target_os = "windows")]
+            let excluded_shortcut = saved.current_container.parent() == Some(root.as_path())
+                && saved
+                    .current_container
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("lnk")
+                            || extension.eq_ignore_ascii_case("url")
+                    })
+                && !self.containers.contains(&saved.current_container);
+            #[cfg(not(target_os = "windows"))]
+            let excluded_shortcut = false;
+            let valid = saved.current_container == root
+                || (saved.current_container.exists() && !excluded_shortcut);
             let target = if valid {
                 saved.current_container
             } else {
