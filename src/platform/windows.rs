@@ -874,8 +874,9 @@ impl OverlayRenderer for WindowsOverlay {
                 return Err(last_error());
             }
             input.cursor = (point.x as f32, point.y as f32);
-            let pressed = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
-            if pressed && !self.mouse_down {
+            let button_state = GetAsyncKeyState(VK_LBUTTON as i32);
+            let pressed = button_state < 0;
+            if (pressed && !self.mouse_down) || (button_state as u16 & 1) != 0 {
                 input.clicks.push((
                     input.cursor.0,
                     input.cursor.1,

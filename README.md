@@ -199,9 +199,9 @@ Folder pools use normal windows from Thunar, Nautilus (`org.gnome.Nautilus` incl
 
 ### Feeding and interaction
 
-Two left-clicks within 400 ms and 16 pixels on exposed aquarium background launch five pellets. Further clicks launch one pellet until 1.8 seconds of inactivity. Desktop-icon and non-aquarium app clicks cancel feeding. Clicks pass through the overlay. Hit tests exclude known file-manager item hitboxes, but their synthetic grid may differ from actual GTK icon positions. Rapid pointer movement can shift a food drop by one frame because clicks use the latest pointer sample.
+Each left-click on exposed aquarium background drops food. The first or a slow click drops one pellet; clicks within 350 ms increase the burst by one per click, up to five. Desktop-icon and non-aquarium app clicks reset the burst. Clicks pass through the overlay. Hit tests exclude known file-manager item hitboxes, but their synthetic grid may differ from actual GTK icon positions. Rapid pointer movement can shift a food drop by one frame because clicks use the latest pointer sample.
 
-Fish avoid the cursor, flock, chase food, and bounce at boundaries. Pellets remain in the clicked Desktop or folder pool, move with its window, and disappear at the floor, on close, or after 20 seconds. Fish ignore unreachable food and spread toward less crowded pellets. The food limit is 256 pellets.
+Fish avoid the cursor, flock, chase food, and bounce at boundaries. Pellets burst in random directions and speeds, slow to a stop, remain in the clicked Desktop or folder pool, and move with its window. They disappear when eaten, when their window closes, or after 120 seconds. Fish ignore unreachable food and spread toward less crowded pellets. The food limit is 100 pellets; new food evicts the oldest first.
 
 ### Resource targets and tests
 

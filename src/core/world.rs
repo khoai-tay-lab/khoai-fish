@@ -10,7 +10,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn now_epoch() -> i64 {
@@ -72,10 +72,10 @@ struct PopulationState {
 }
 pub const STARRED_COLLECTION: &str = "starred:///";
 pub const RECENT_COLLECTION: &str = "recent:///";
-const DOUBLE_CLICK_MS: u32 = 400;
-const FEEDING_IDLE_MS: u32 = 1800;
 const FEEDING_IDLE_SECONDS: f32 = 1.8;
-const FEEDING_BURST: usize = 5;
+const FOOD_CLICK_INTERVAL: Duration = Duration::from_millis(350);
+const MAX_FOOD_BURST: usize = 5;
+const MAX_FOOD_PELLETS: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Portal {
@@ -567,9 +567,8 @@ pub struct World {
     next_food_id: u64,
     pub feeding_mode: bool,
     pub feeding_timeout: f32,
-    last_bg_click_time: Option<u32>,
-    last_bg_click_pos: Option<(f32, f32)>,
-    last_mode_click_time: Option<u32>,
+    last_food_click: Option<Instant>,
+    food_click_streak: usize,
     pub active_interaction_target: Option<InteractionTarget>,
     pub pools: Vec<WindowPool>,
     pub species: Vec<Species>,
@@ -741,9 +740,8 @@ impl World {
             next_food_id: 0,
             feeding_mode: false,
             feeding_timeout: 0.,
-            last_bg_click_time: None,
-            last_bg_click_pos: None,
-            last_mode_click_time: None,
+            last_food_click: None,
+            food_click_streak: 0,
             active_interaction_target: None,
             pools: vec![WindowPool {
                 window_id: 0,
@@ -1593,9 +1591,8 @@ impl World {
     fn reset_feeding_mode(&mut self) {
         self.feeding_mode = false;
         self.feeding_timeout = 0.;
-        self.last_bg_click_time = None;
-        self.last_bg_click_pos = None;
-        self.last_mode_click_time = None;
+        self.last_food_click = None;
+        self.food_click_streak = 0;
     }
 
     fn background_pool(&self, x: f32, y: f32) -> Option<u64> {
@@ -1650,53 +1647,39 @@ impl World {
         self.active_interaction_target = target;
     }
 
-    pub fn handle_click(&mut self, x: f32, y: f32, time: u32) {
+    pub fn handle_click(&mut self, x: f32, y: f32, _time: u32) {
+        self.handle_click_at(x, y, Instant::now());
+    }
+
+    fn handle_click_at(&mut self, x: f32, y: f32, now: Instant) {
         let clicked = self.background_pool(x, y);
         let eligible = match self.active_interaction_target {
             Some(InteractionTarget::Desktop) => clicked == Some(0),
             Some(InteractionTarget::FocusedWindow(id)) => clicked == Some(id),
             None => false,
         };
-        if !eligible {
+        if !eligible || !self.enable_feeding {
             self.reset_feeding_mode();
             return;
         }
-        if self.feeding_mode
-            && self
-                .last_mode_click_time
-                .is_some_and(|last| time.wrapping_sub(last) > FEEDING_IDLE_MS)
+        self.food_click_streak = if self
+            .last_food_click
+            .is_some_and(|last| now.saturating_duration_since(last) <= FOOD_CLICK_INTERVAL)
         {
-            self.reset_feeding_mode();
-        }
-        if self.feeding_mode {
-            self.last_mode_click_time = Some(time);
-            self.feeding_timeout = FEEDING_IDLE_SECONDS;
-            self.feed(x, y);
-            return;
-        }
-        let double_click = self.last_bg_click_time.is_some_and(|last| {
-            time.wrapping_sub(last) <= DOUBLE_CLICK_MS
-                && self
-                    .last_bg_click_pos
-                    .is_some_and(|(old_x, old_y)| (x - old_x).hypot(y - old_y) < 16.)
-        });
-        if double_click {
-            self.feeding_mode = true;
-            self.feeding_timeout = FEEDING_IDLE_SECONDS;
-            self.last_mode_click_time = Some(time);
-            self.last_bg_click_time = None;
-            self.last_bg_click_pos = None;
-            for _ in 0..FEEDING_BURST {
-                self.feed(x, y);
-            }
+            (self.food_click_streak + 1).min(MAX_FOOD_BURST)
         } else {
-            self.last_bg_click_time = Some(time);
-            self.last_bg_click_pos = Some((x, y));
+            1
+        };
+        self.last_food_click = Some(now);
+        self.feeding_mode = self.food_click_streak > 1;
+        self.feeding_timeout = FEEDING_IDLE_SECONDS;
+        for _ in 0..self.food_click_streak {
+            self.feed(x, y);
         }
     }
 
     pub fn advance_feeding(&mut self, elapsed: f32) {
-        if self.feeding_mode {
+        if self.feeding_timeout > 0. {
             self.feeding_timeout = (self.feeding_timeout - elapsed.max(0.)).max(0.);
             if self.feeding_timeout == 0. {
                 self.reset_feeding_mode();
@@ -1705,7 +1688,7 @@ impl World {
     }
 
     pub fn feed(&mut self, x: f32, y: f32) {
-        if !self.enable_feeding || self.food.len() >= 256 {
+        if !self.enable_feeding {
             return;
         }
         if let Some(p) = self.pools.iter().rev().find(|p| {
@@ -1716,18 +1699,54 @@ impl World {
                     .any(|&r| covers(r, x, y))
         }) {
             let mut rng = rand::thread_rng();
+            let (vx, vy) = physics::food_burst_velocity(&mut rng);
+            while self.food.len() >= MAX_FOOD_PELLETS {
+                self.food.remove(0);
+            }
             self.food.push(Food {
                 id: self.next_food_id,
                 x,
                 y,
-                vx: rng.gen_range(-75.0..75.0),
-                vy: rng.gen_range(-170.0..-110.0),
+                vx,
+                vy,
                 container_path: p.target_path.clone(),
                 owner_window_id: (p.window_id != 0).then_some(p.window_id),
                 age: 0.,
             });
             self.next_food_id = self.next_food_id.wrapping_add(1);
         }
+    }
+
+    fn advance_food(&mut self, dt: f32) {
+        let pools = &self.pools;
+        self.food.retain_mut(|food| {
+            physics::update_food(food, dt);
+            if food.age >= physics::FOOD_LIFETIME {
+                return false;
+            }
+            let Some(bounds) = physics::food_bounds(food, pools) else {
+                return false;
+            };
+            let left = bounds.x as f32 + 3.;
+            let right = (bounds.x + bounds.w) as f32 - 3.;
+            let top = bounds.y as f32 + 3.;
+            let bottom = (bounds.y + bounds.h) as f32 - 3.;
+            if right < left {
+                food.x = bounds.center().0;
+                food.vx = 0.;
+            } else if food.x < left || food.x > right {
+                food.x = food.x.clamp(left, right);
+                food.vx = 0.;
+            }
+            if bottom < top {
+                food.y = bounds.center().1;
+                food.vy = 0.;
+            } else if food.y < top || food.y > bottom {
+                food.y = food.y.clamp(top, bottom);
+                food.vy = 0.;
+            }
+            true
+        });
     }
     #[cfg(test)]
     fn move_to(f: &mut Fish, path: &Path, pools: &[WindowPool], root: &Path) {
@@ -2185,14 +2204,7 @@ impl World {
         }
         self.bubbles.retain(|bubble| bubble.age < 2.4);
         if self.fish.iter().all(|fish| fish.dormant) {
-            for food in &mut self.food {
-                physics::update_food(food, dt);
-            }
-            self.food.retain(|food| {
-                food.age < physics::FOOD_LIFETIME
-                    && physics::food_bounds(food, &self.pools)
-                        .is_some_and(|bounds| food.y < (bounds.y + bounds.h) as f32)
-            });
+            self.advance_food(dt);
             return;
         }
         let root = self.pools[0].target_path.clone();
@@ -2558,14 +2570,7 @@ impl World {
         }
         self.normalize_fish_aliases();
         self.mark_hidden_fish_dormant();
-        for p in &mut self.food {
-            physics::update_food(p, dt);
-        }
-        self.food.retain(|f| {
-            f.age < physics::FOOD_LIFETIME
-                && physics::food_bounds(f, &self.pools)
-                    .is_some_and(|bounds| f.y < (bounds.y + bounds.h) as f32)
-        });
+        self.advance_food(dt);
     }
 }
 
@@ -3608,13 +3613,13 @@ mod tests {
         assert_eq!(w.fish[1].state, FishState::FleeCursor);
         w.handle_click(200., 200., 1000);
         w.handle_click(200., 200., 1200);
-        assert_eq!(w.food.len(), FEEDING_BURST);
+        assert_eq!(w.food.len(), 3);
         assert!(w.food.iter().all(|food| food.owner_window_id == Some(10)));
         w.set_active_interaction(Some(99), (500., 500.));
         assert_eq!(w.active_interaction_target, None);
         assert!(!w.feeding_mode);
         w.handle_click(500., 500., 1300);
-        assert_eq!(w.food.len(), FEEDING_BURST);
+        assert_eq!(w.food.len(), 3);
         (w.fish[0].screen_x, w.fish[0].screen_y) = (500., 500.);
         w.set_active_interaction(None, (500., 500.));
         w.step_with_rng(0., 12, (500., 500.), &mut StepRng::new(0, 0));
@@ -3623,7 +3628,7 @@ mod tests {
         let before = w.food.len();
         w.handle_click(500., 500., 1400);
         w.handle_click(500., 500., 1600);
-        assert_eq!(w.food.len(), before + FEEDING_BURST);
+        assert_eq!(w.food.len(), before + 3);
         assert_eq!(w.food.last().unwrap().owner_window_id, None);
     }
 
@@ -3857,28 +3862,30 @@ mod tests {
     }
 
     #[test]
-    fn background_double_click_feeds_and_icon_or_app_click_resets_mode() {
+    fn background_clicks_feed_and_icon_or_app_click_resets_mode() {
         let mut w = quiet_world();
         w.set_containers(vec!["/Desktop/icon".into()]);
         w.set_active_interaction(None, (500., 500.));
-        w.handle_click(500., 500., 1000);
-        assert!(w.food.is_empty());
+        let start = Instant::now();
+        w.handle_click_at(500., 500., start);
+        assert_eq!(w.food.len(), 1);
         assert!(!w.feeding_mode);
-        w.handle_click(505., 505., 1300);
+        w.handle_click_at(505., 505., start + Duration::from_millis(300));
         assert!(w.feeding_mode);
-        assert_eq!(w.food.len(), FEEDING_BURST);
-        assert!(w.food.iter().all(|food| {
-            (-75.0..75.0).contains(&food.vx) && (-170.0..-110.0).contains(&food.vy)
-        }));
-        w.handle_click(550., 550., 1400);
-        assert_eq!(w.food.len(), FEEDING_BURST + 1);
-        w.handle_click(48., 48., 1500);
+        assert_eq!(w.food.len(), 3);
+        assert!(w
+            .food
+            .iter()
+            .all(|food| { (35.0..=185.0).contains(&food.vx.hypot(food.vy)) }));
+        w.handle_click_at(550., 550., start + Duration::from_millis(400));
+        assert_eq!(w.food.len(), 6);
+        w.handle_click_at(48., 48., start + Duration::from_millis(500));
         assert!(!w.feeding_mode);
-        assert_eq!(w.food.len(), FEEDING_BURST + 1);
-        w.handle_click(500., 500., 1600);
-        w.handle_click(500., 500., 2001);
+        assert_eq!(w.food.len(), 6);
+        w.handle_click_at(500., 500., start + Duration::from_millis(600));
+        w.handle_click_at(500., 500., start + Duration::from_millis(1001));
         assert!(!w.feeding_mode);
-        w.handle_click(500., 500., 2200);
+        w.handle_click_at(500., 500., start + Duration::from_millis(1200));
         assert!(w.feeding_mode);
         w.sync_visibility(&[ScreenWindow {
             window_id: 99,
@@ -3891,16 +3898,55 @@ mod tests {
             is_desktop: false,
         }]);
         w.set_active_interaction(None, (500., 500.));
-        w.handle_click(500., 500., 2300);
+        w.handle_click_at(500., 500., start + Duration::from_millis(1300));
         assert!(!w.feeding_mode);
         w.sync_visibility(&[]);
         w.set_active_interaction(None, (500., 500.));
-        w.handle_click(500., 500., 2400);
-        w.handle_click(500., 500., 2600);
+        w.handle_click_at(500., 500., start + Duration::from_millis(1400));
+        w.handle_click_at(500., 500., start + Duration::from_millis(1600));
         assert!(w.feeding_mode);
         w.advance_feeding(1.9);
         assert!(!w.feeding_mode);
         assert_eq!(w.feeding_timeout, 0.);
+    }
+
+    #[test]
+    fn slow_and_rapid_clicks_scale_from_one_to_five_pellets() {
+        let mut world = quiet_world();
+        world.set_active_interaction(None, (500., 500.));
+        let start = Instant::now();
+        for (index, expected) in [1, 3, 6, 10, 15, 20].into_iter().enumerate() {
+            world.handle_click_at(
+                500.,
+                500.,
+                start + Duration::from_millis(index as u64 * 200),
+            );
+            assert_eq!(world.food.len(), expected);
+        }
+        world.handle_click_at(500., 500., start + Duration::from_millis(1351));
+        assert_eq!(world.food.len(), 21);
+        assert!(!world.feeding_mode);
+    }
+
+    #[test]
+    fn food_cap_evicts_oldest_and_pellets_expire_after_120_seconds() {
+        let mut world = quiet_world();
+        world.fish.clear();
+        for _ in 0..105 {
+            world.feed(500., 500.);
+        }
+        assert_eq!(world.food.len(), MAX_FOOD_PELLETS);
+        assert_eq!(world.food.first().unwrap().id, 5);
+        assert_eq!(world.food.last().unwrap().id, 104);
+        world.food[0].age = 119.99;
+        world.step_with_rng(
+            0.02,
+            12,
+            (-1000., -1000.),
+            &mut rand::rngs::mock::StepRng::new(0, 0),
+        );
+        assert_eq!(world.food.len(), 99);
+        assert_eq!(world.food.first().unwrap().id, 6);
     }
 
     #[test]
@@ -3918,15 +3964,15 @@ mod tests {
         w.set_active_interaction(Some(10), (300., 300.));
         w.handle_click(300., 300., 1000);
         w.handle_click(300., 300., 1200);
-        assert_eq!(w.food.len(), FEEDING_BURST);
+        assert_eq!(w.food.len(), 3);
         assert!(w.food.iter().all(|food| food.owner_window_id == Some(10)));
         w.handle_click(icon.0, icon.1, 1300);
         assert!(!w.feeding_mode);
-        assert_eq!(w.food.len(), FEEDING_BURST);
+        assert_eq!(w.food.len(), 3);
     }
 
     #[test]
-    fn folder_food_tracks_its_window_and_despawns_at_the_floor_or_close() {
+    fn folder_food_tracks_its_window_and_stops_at_the_edge_or_close() {
         let mut w = quiet_world();
         let mut folder = pool(10, "/Desktop/folder", 100);
         w.sync_pools(vec![folder.clone()], w.pools[0].bounds);
@@ -3948,7 +3994,11 @@ mod tests {
             (-1000., -1000.),
             &mut rand::rngs::mock::StepRng::new(0, 0),
         );
-        assert!(w.food.iter().all(|food| food.owner_window_id != Some(10)));
+        assert!(w.food.iter().any(|food| {
+            food.owner_window_id == Some(10)
+                && food.y <= (folder.bounds.y + folder.bounds.h) as f32 - 3.
+                && food.vy == 0.
+        }));
         w.feed(200., 200.);
         assert!(w.food.iter().any(|food| food.owner_window_id == Some(10)));
         w.sync_pools(vec![], w.pools[0].bounds);

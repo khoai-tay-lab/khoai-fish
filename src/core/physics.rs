@@ -1,6 +1,7 @@
 use super::types::*;
-pub const FOOD_LIFETIME: f32 = 20.;
-const FOOD_GRAVITY: f32 = 190.;
+use rand::Rng;
+pub const FOOD_LIFETIME: f32 = 120.;
+const FOOD_DAMPING: f32 = 4.5;
 const FORAGE_SPEED_MULTIPLIER: f32 = 1.85;
 pub const ACTIVE_EMERGENCE_PROBABILITY: f32 = 0.90;
 pub const ACTIVE_DESKTOP_ENTRY_PROBABILITY: f32 = 0.10;
@@ -129,15 +130,8 @@ pub fn can_access_food(fish: &Fish, food: &Food, connected: &[u64]) -> bool {
                 .is_some_and(|id| id != fish.owner_window_id && connected.contains(&id)))
 }
 
-pub fn food_remaining_time(food: &Food, bounds: Rect) -> f32 {
-    let lifetime = (FOOD_LIFETIME - food.age).max(0.);
-    let distance = (bounds.y + bounds.h) as f32 - food.y;
-    if lifetime == 0. || distance <= 0. {
-        return 0.;
-    }
-    let to_bottom =
-        (-food.vy + (food.vy * food.vy + 2. * FOOD_GRAVITY * distance).sqrt()) / FOOD_GRAVITY;
-    lifetime.min(to_bottom)
+pub fn food_remaining_time(food: &Food, _bounds: Rect) -> f32 {
+    (FOOD_LIFETIME - food.age).max(0.)
 }
 
 pub fn food_intercept(
@@ -159,7 +153,18 @@ pub fn food_intercept(
         return None;
     }
     let lead = (travel * 0.6).min(0.5);
-    Some(((food.x + food.vx * lead, food.y + food.vy * lead), travel))
+    let drift = (1. - (-FOOD_DAMPING * lead).exp()) / FOOD_DAMPING;
+    let target = (
+        (food.x + food.vx * drift).clamp(bounds.x as f32, (bounds.x + bounds.w - 1) as f32),
+        (food.y + food.vy * drift).clamp(bounds.y as f32, (bounds.y + bounds.h - 1) as f32),
+    );
+    Some((target, travel))
+}
+
+pub fn food_burst_velocity(rng: &mut impl Rng) -> (f32, f32) {
+    let theta = rng.gen_range(0.0..std::f32::consts::TAU);
+    let speed = rng.gen_range(35.0..=185.0);
+    (theta.cos() * speed, theta.sin() * speed)
 }
 
 pub fn connected_windows(owner: u64, pools: &[WindowPool]) -> Vec<u64> {
@@ -437,10 +442,16 @@ pub fn update_food(food: &mut Food, dt: f32) {
     if dt <= 0. {
         return;
     }
-    food.vx *= 0.96;
-    food.vy += FOOD_GRAVITY * dt;
-    food.x += food.vx * dt;
-    food.y += food.vy * dt;
+    let damping = (-FOOD_DAMPING * dt).exp();
+    let drift = (1. - damping) / FOOD_DAMPING;
+    food.x += food.vx * drift;
+    food.y += food.vy * drift;
+    food.vx *= damping;
+    food.vy *= damping;
+    if food.vx.hypot(food.vy) < 0.05 {
+        food.vx = 0.;
+        food.vy = 0.;
+    }
     food.age += dt;
 }
 
@@ -632,15 +643,15 @@ mod tests {
         food.vy = -100.;
         let ((target_x, target_y), travel) = food_intercept(&fish, &food, bounds, 30.).unwrap();
         let lead = (travel * 0.6).min(0.5);
-        assert!((target_x - (food.x + food.vx * lead)).abs() < 1e-5);
-        assert!((target_y - (food.y + food.vy * lead)).abs() < 1e-5);
-        food.x = 480.;
-        food.y = 480.;
-        food.vy = 120.;
-        assert!(food_remaining_time(&food, bounds) < 0.2);
+        let drift = (1. - (-FOOD_DAMPING * lead).exp()) / FOOD_DAMPING;
+        assert!((target_x - (food.x + food.vx * drift)).abs() < 1e-5);
+        assert!((target_y - (food.y + food.vy * drift)).abs() < 1e-5);
+        food.x = 510.;
         assert!(food_intercept(&fish, &food, bounds, 30.).is_none());
-        food.age = 19.95;
+        food.age = 119.95;
+        food.x = 130.;
         food.y = 130.;
+        assert!(food_remaining_time(&food, bounds) < 0.1);
         assert!(food_intercept(&fish, &food, bounds, 30.).is_none());
     }
 
@@ -698,27 +709,38 @@ mod tests {
         assert_eq!(fish.state, FishState::SeekFood);
     }
     #[test]
-    fn food_launch_rises_then_falls_with_drag() {
+    fn radial_food_velocity_varies_and_decelerates_to_rest() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(42);
+        let velocities: Vec<_> = (0..100).map(|_| food_burst_velocity(&mut rng)).collect();
+        assert!(velocities
+            .iter()
+            .all(|(vx, vy)| { (35.0..=185.0).contains(&vx.hypot(*vy)) }));
+        assert!(velocities.iter().any(|(vx, vy)| *vx > 0. && *vy > 0.));
+        assert!(velocities.iter().any(|(vx, vy)| *vx < 0. && *vy < 0.));
+        let speeds: Vec<_> = velocities.iter().map(|(vx, vy)| vx.hypot(*vy)).collect();
+        assert!(speeds.iter().copied().fold(f32::INFINITY, f32::min) < 80.);
+        assert!(speeds.iter().copied().fold(0., f32::max) > 140.);
         let mut food = Food {
             id: 1,
             x: 100.,
             y: 100.,
-            vx: 50.,
-            vy: -150.,
+            vx: 180.,
+            vy: 0.,
             container_path: "/Desktop".into(),
             owner_window_id: None,
             age: 0.,
         };
         update_food(&mut food, 0.1);
-        assert!((food.vx - 48.).abs() < 1e-5);
-        assert!((food.vy + 131.).abs() < 1e-5);
-        assert!(food.x > 100. && food.y < 100.);
-        for _ in 0..20 {
+        assert!((food.vx - 180. * (-0.45_f32).exp()).abs() < 1e-4);
+        assert_eq!(food.y, 100.);
+        assert!(food.x > 100.);
+        for _ in 0..30 {
             update_food(&mut food, 0.1);
         }
-        assert!(food.vy > 0.);
-        assert!(food.vx < 48.);
-        assert!(food.y > 100.);
+        assert_eq!(food.vx, 0.);
+        assert_eq!(food.vy, 0.);
+        assert!((food.x - 140.).abs() < 0.1);
     }
     #[test]
     fn connections_are_transitive_but_desktop_is_not_a_bridge() {
