@@ -1,6 +1,6 @@
 use eframe::egui;
 use khoai_fish::core::{
-    config::{self, AllowedAppClass, AppConfig, WindowMode},
+    config::{self, AllowedAppClass, AppConfig, ConfigNotice, WindowMode},
     daemon,
     sprite::{head_glyph, mirrored_glyph, visual_heading, wave_anchor_offset},
     types::BehaviorArchetype,
@@ -8,7 +8,7 @@ use khoai_fish::core::{
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy)]
@@ -79,6 +79,8 @@ enum Key {
     Paused,
     Pause,
     Resume,
+    ConfigMigrated,
+    ConfigBackedUp,
 }
 
 const TEXT: &[(&str, &str)] = &[
@@ -159,6 +161,14 @@ const TEXT: &[(&str, &str)] = &[
     ("Paused", "Tạm dừng"),
     ("Pause", "Tạm dừng"),
     ("Resume", "Tiếp tục"),
+    (
+        "Configuration migrated to the current version.",
+        "Đã chuyển cấu hình sang phiên bản hiện tại.",
+    ),
+    (
+        "Old configuration was backed up to",
+        "Đã sao lưu cấu hình cũ vào",
+    ),
 ];
 
 struct I18n<'a>(&'a str);
@@ -400,6 +410,8 @@ enum Status {
     State(Key),
     Error(String),
     SavedWithError(String),
+    Migrated,
+    BackedUp(PathBuf),
 }
 
 struct FishUi {
@@ -410,6 +422,7 @@ struct FishUi {
     custom_class: String,
     detected_classes: Vec<String>,
     status: Option<Status>,
+    last_notice_check: Instant,
     confirm_apply: bool,
 }
 
@@ -418,6 +431,12 @@ impl FishUi {
         install_font(ctx);
         let path = config::config_path()?;
         let config = config::load_or_create(&path)?;
+        let status = match config::take_notice(&path) {
+            Ok(Some(ConfigNotice::Migrated)) => Some(Status::Migrated),
+            Ok(Some(ConfigNotice::BackedUp(backup))) => Some(Status::BackedUp(backup)),
+            Ok(None) => None,
+            Err(error) => Some(Status::Error(error.to_string())),
+        };
         Ok(Self {
             config,
             path,
@@ -425,7 +444,8 @@ impl FishUi {
             selected: 0,
             custom_class: String::new(),
             detected_classes: detect_window_classes(),
-            status: None,
+            status,
+            last_notice_check: Instant::now(),
             confirm_apply: false,
         })
     }
@@ -830,6 +850,15 @@ fn mode_combo(ui: &mut egui::Ui, lang: &str, class: &str, mode: &mut WindowMode)
 
 impl eframe::App for FishUi {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.last_notice_check.elapsed() >= Duration::from_millis(500) {
+            if let Ok(Some(notice)) = config::take_notice(&self.path) {
+                self.status = Some(match notice {
+                    ConfigNotice::Migrated => Status::Migrated,
+                    ConfigNotice::BackedUp(path) => Status::BackedUp(path),
+                });
+            }
+            self.last_notice_check = Instant::now();
+        }
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("khoai-fish");
@@ -891,12 +920,21 @@ impl eframe::App for FishUi {
                             self.path.display(),
                             t.tr(Key::Error)
                         ),
+                        Status::Migrated => t.tr(Key::ConfigMigrated).to_owned(),
+                        Status::BackedUp(path) => {
+                            format!("{} {}", t.tr(Key::ConfigBackedUp), path.display())
+                        }
                     };
                     let (background, foreground) =
                         if matches!(status, Status::Error(_) | Status::SavedWithError(_)) {
                             (
                                 egui::Color32::from_rgb(80, 33, 37),
                                 egui::Color32::LIGHT_RED,
+                            )
+                        } else if matches!(status, Status::BackedUp(_)) {
+                            (
+                                egui::Color32::from_rgb(82, 62, 27),
+                                egui::Color32::from_rgb(255, 211, 128),
                             )
                         } else {
                             (
@@ -1121,7 +1159,7 @@ mod tests {
     use super::*;
     #[test]
     fn both_languages_have_every_translation() {
-        assert_eq!(TEXT.len(), Key::Resume as usize + 1);
+        assert_eq!(TEXT.len(), Key::ConfigBackedUp as usize + 1);
         for index in 0..TEXT.len() {
             assert!(!TEXT[index].0.trim().is_empty(), "English key {index}");
             assert!(!TEXT[index].1.trim().is_empty(), "Vietnamese key {index}");

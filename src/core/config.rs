@@ -1,5 +1,6 @@
-use super::types::{BehaviorArchetype, Config, Species, SpriteRow};
+use super::types::{BehaviorArchetype, Config as RuntimeConfig, Species, SpriteRow};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
     fs,
     io::Write,
@@ -7,6 +8,18 @@ use std::{
 };
 
 pub type ConfigResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub type Config = AppConfig;
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ConfigNotice {
+    Migrated,
+    BackedUp(PathBuf),
+}
+
+fn default_config_version() -> u32 {
+    CURRENT_CONFIG_VERSION
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowMode {
@@ -14,10 +27,26 @@ pub enum WindowMode {
     TitlebarOnly,
 }
 
+impl Default for WindowMode {
+    fn default() -> Self {
+        Self::FullWindow
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AllowedAppClass {
     pub class: String,
     pub mode: WindowMode,
+}
+
+impl Default for AllowedAppClass {
+    fn default() -> Self {
+        Self {
+            class: String::new(),
+            mode: WindowMode::FullWindow,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +154,8 @@ fn rgb24(color: [u8; 4]) -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     pub language: String,
     pub fps: u32,
     pub idle_sleep_secs: f32,
@@ -150,6 +181,7 @@ impl Default for AppConfig {
             item.count = 75 / 12 + usize::from(index < 75 % 12);
         }
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             language: "vi".into(),
             fps: 30,
             idle_sleep_secs: 10.0,
@@ -169,7 +201,76 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn migrate(mut raw: Value) -> Result<(Self, bool), String> {
+        let original = raw.clone();
+        let object = raw
+            .as_object_mut()
+            .ok_or_else(|| "Configuration must be a JSON object".to_owned())?;
+        let version = match object.get("config_version") {
+            Some(value) => u32::try_from(
+                value
+                    .as_u64()
+                    .ok_or_else(|| "Invalid configuration version".to_owned())?,
+            )
+            .map_err(|_| "Invalid configuration version".to_owned())?,
+            None => 0,
+        };
+        if version > CURRENT_CONFIG_VERSION {
+            return Err(format!("Unsupported configuration version {version}"));
+        }
+
+        let total = object
+            .get("total_fish")
+            .and_then(Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| (1..=1000).contains(count))
+            .unwrap_or(75);
+        for (old, new) in [
+            ("feeding", "enable_feeding"),
+            ("bubbles", "enable_bubbles"),
+            ("resize_ejection", "enable_resize_ejection"),
+        ] {
+            move_field(object, old, new);
+        }
+        if !object.contains_key("species") && object.contains_key("total_fish") {
+            let mut species = serde_json::to_value(AppConfig::default().species)
+                .map_err(|error| error.to_string())?;
+            distribute_counts(species.as_array_mut().unwrap(), total);
+            object.insert("species".into(), species);
+        }
+        if let Some(species) = object.get_mut("species").and_then(Value::as_array_mut) {
+            let len = species.len();
+            for (index, item) in species.iter_mut().enumerate() {
+                let entry = item
+                    .as_object_mut()
+                    .ok_or_else(|| format!("Species {index} must be a JSON object"))?;
+                migrate_species(entry, index, len, total)?;
+            }
+        }
+        if let Some(classes) = object
+            .get_mut("allowed_app_classes")
+            .and_then(Value::as_array_mut)
+        {
+            for class in classes {
+                if let Some(name) = class.as_str() {
+                    *class = serde_json::json!({"class": name, "mode": "FullWindow"});
+                }
+            }
+        }
+        object.insert("config_version".into(), Value::from(CURRENT_CONFIG_VERSION));
+        let config: Self = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+        config.validate().map_err(|e| e.to_string())?;
+        let canonical = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+        let migrated = version < CURRENT_CONFIG_VERSION
+            || raw != original
+            || missing_known_fields(&original, &canonical);
+        Ok((config, migrated))
+    }
+
     pub fn validate(&self) -> ConfigResult<()> {
+        if self.config_version != CURRENT_CONFIG_VERSION {
+            return Err("Unsupported configuration version".into());
+        }
         let count = self
             .species
             .iter()
@@ -216,7 +317,7 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn runtime(&self) -> (Config, Vec<Species>, Vec<usize>) {
+    pub fn runtime(&self) -> (RuntimeConfig, Vec<Species>, Vec<usize>) {
         let species: Vec<_> = self
             .species
             .iter()
@@ -225,7 +326,7 @@ impl AppConfig {
             .collect();
         let counts = self.species.iter().map(|item| item.count).collect();
         (
-            Config {
+            RuntimeConfig {
                 fps: self.fps,
                 total_fish: self.species.iter().map(|item| item.count).sum(),
                 cursor_flee_radius: self.cursor_flee_radius,
@@ -235,6 +336,119 @@ impl AppConfig {
             species,
             counts,
         )
+    }
+}
+
+fn move_field(object: &mut Map<String, Value>, old: &str, new: &str) {
+    if !object.contains_key(new) {
+        if let Some(value) = object.remove(old) {
+            object.insert(new.into(), value);
+        }
+    }
+}
+
+fn rgba(color: u64, alpha: u8) -> Value {
+    serde_json::json!([
+        ((color >> 16) & 255) as u8,
+        ((color >> 8) & 255) as u8,
+        (color & 255) as u8,
+        alpha
+    ])
+}
+
+fn migrate_species(
+    entry: &mut Map<String, Value>,
+    index: usize,
+    len: usize,
+    total: usize,
+) -> Result<(), String> {
+    for (old, new) in [
+        ("behavior", "archetype"),
+        ("visual_scale", "scale"),
+        ("base_speed", "speed"),
+    ] {
+        move_field(entry, old, new);
+    }
+    if !entry.contains_key("active_hours") {
+        if let (Some(start), Some(end)) = (
+            entry.get("active_start_hour").and_then(Value::as_u64),
+            entry.get("active_end_hour").and_then(Value::as_u64),
+        ) {
+            entry.insert("active_hours".into(), serde_json::json!([start, end]));
+        }
+    }
+    if let Some(sprite) = entry.get("sprite").and_then(Value::as_str) {
+        let chars: Vec<char> = sprite.chars().collect();
+        if chars.len() >= 2 {
+            entry
+                .entry("tail_glyph")
+                .or_insert_with(|| Value::String(chars[0].to_string()));
+            entry
+                .entry("body_glyph")
+                .or_insert_with(|| Value::String(chars[1..chars.len() - 1].iter().collect()));
+            entry
+                .entry("head_glyph")
+                .or_insert_with(|| Value::String(chars[chars.len() - 1].to_string()));
+        }
+    }
+    if let Some(color) = entry.get("color").and_then(Value::as_u64) {
+        entry
+            .entry("body_color")
+            .or_insert_with(|| rgba(color, 255));
+        entry
+            .entry("tail_color")
+            .or_insert_with(|| rgba(color, 152));
+    }
+    if let Some(color) = entry.get("eye_color").and_then(Value::as_u64) {
+        entry
+            .entry("head_color")
+            .or_insert_with(|| rgba(color, 255));
+    }
+    for (field, alpha) in [
+        ("head_color", 255),
+        ("body_color", 255),
+        ("tail_color", 152),
+        ("accent_color", 255),
+    ] {
+        if let Some(color) = entry.get(field).and_then(Value::as_u64) {
+            entry.insert(field.into(), rgba(color, alpha));
+        }
+    }
+    if !entry.contains_key("count") {
+        if len == 0 {
+            return Err("Species list is empty".into());
+        }
+        entry.insert(
+            "count".into(),
+            Value::from(total / len + usize::from(index < total % len)),
+        );
+    }
+    Ok(())
+}
+
+fn distribute_counts(species: &mut [Value], total: usize) {
+    let len = species.len();
+    for (index, item) in species.iter_mut().enumerate() {
+        if let Some(entry) = item.as_object_mut() {
+            entry.insert(
+                "count".into(),
+                Value::from(total / len + usize::from(index < total % len)),
+            );
+        }
+    }
+}
+
+fn missing_known_fields(raw: &Value, canonical: &Value) -> bool {
+    match (raw, canonical) {
+        (Value::Object(old), Value::Object(new)) => new.iter().any(|(key, value)| {
+            old.get(key)
+                .is_none_or(|previous| missing_known_fields(previous, value))
+        }),
+        (Value::Array(old), Value::Array(new)) if old.len() == new.len() => old
+            .iter()
+            .zip(new)
+            .any(|(previous, value)| missing_known_fields(previous, value)),
+        _ => false,
     }
 }
 
@@ -252,14 +466,93 @@ pub fn config_path() -> ConfigResult<PathBuf> {
 }
 
 pub fn load_or_create(path: &Path) -> ConfigResult<AppConfig> {
-    if !path.exists() {
-        let config = AppConfig::default();
-        save_atomic(path, &config)?;
-        return Ok(config);
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let config = AppConfig::default();
+            save_atomic(path, &config)?;
+            return Ok(config);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let parsed = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|error| error.to_string())
+        .and_then(AppConfig::migrate);
+    match parsed {
+        Ok((config, migrated)) => {
+            if migrated {
+                save_atomic(path, &config)?;
+                persist_notice(path, &ConfigNotice::Migrated);
+            }
+            Ok(config)
+        }
+        Err(_) => {
+            let backup = backup_invalid_config(path, &bytes)?;
+            let config = AppConfig::default();
+            save_atomic(path, &config)?;
+            persist_notice(path, &ConfigNotice::BackedUp(backup));
+            Ok(config)
+        }
     }
-    let config: AppConfig = serde_json::from_slice(&fs::read(path)?)?;
-    config.validate()?;
-    Ok(config)
+}
+
+fn notice_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.notice",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+fn persist_notice(path: &Path, notice: &ConfigNotice) {
+    if let Ok(bytes) = serde_json::to_vec(notice) {
+        let _ = fs::write(notice_path(path), bytes);
+    }
+}
+
+pub fn take_notice(path: &Path) -> ConfigResult<Option<ConfigNotice>> {
+    let notice = notice_path(path);
+    let bytes = match fs::read(&notice) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let result = serde_json::from_slice(&bytes)?;
+    fs::remove_file(notice)?;
+    Ok(Some(result))
+}
+
+fn backup_invalid_config(path: &Path, bytes: &[u8]) -> ConfigResult<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or("Invalid configuration path")?
+        .to_string_lossy();
+    for index in 0..1000 {
+        let suffix = if index == 0 {
+            format!("{name}.bak")
+        } else {
+            format!("{name}.bak.{index}")
+        };
+        let backup = path.with_file_name(suffix);
+        let mut destination = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let result = (|| -> std::io::Result<()> {
+            destination.write_all(bytes)?;
+            destination.sync_all()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&backup);
+            return Err(error.into());
+        }
+        return Ok(backup);
+    }
+    Err("Too many configuration backups".into())
 }
 
 pub fn save_atomic(path: &Path, config: &AppConfig) -> ConfigResult<()> {
@@ -322,6 +615,17 @@ pub(crate) fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_config_path(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("khoai-fish-{name}-{}-{unique}", std::process::id()))
+            .join("config.json")
+    }
+
     #[test]
     fn default_config_round_trips_and_converts() {
         let config = AppConfig::default();
@@ -351,6 +655,126 @@ mod tests {
         value.as_object_mut().unwrap().remove("paused");
         let config: AppConfig = serde_json::from_value(value).unwrap();
         assert!(!config.paused);
+    }
+
+    #[test]
+    fn legacy_config_migrates_species_and_missing_fields() {
+        let path = temp_config_path("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "fps": 45,
+            "total_fish": 3,
+            "priority_folders": ["/tmp/favorites"],
+            "allowed_app_classes": [{"class": "ExampleApp"}],
+            "species": [{
+                "name": "Legacy fish",
+                "sprite": "◢◈▶",
+                "color": 1122867,
+                "eye_color": 11259375,
+                "behavior": "Schooling",
+                "visual_scale": 1.2,
+                "base_speed": 1.5,
+                "active_start_hour": 7,
+                "active_end_hour": 19,
+                "extra_rows": [{"glyphs": "~"}]
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let config = load_or_create(&path).unwrap();
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(config.fps, 45);
+        assert!(!config.paused);
+        assert_eq!(config.species.len(), 1);
+        assert_eq!(config.species[0].name, "Legacy fish");
+        assert_eq!(config.species[0].count, 3);
+        assert_eq!(config.species[0].tail_glyph, "◢");
+        assert_eq!(config.species[0].body_glyph, "◈");
+        assert_eq!(config.species[0].head_glyph, "▶");
+        assert_eq!(config.species[0].body_color, [17, 34, 51, 255]);
+        assert_eq!(config.species[0].head_color, [171, 205, 239, 255]);
+        assert_eq!(config.species[0].active_hours, [7, 19]);
+        assert_eq!(config.species[0].extra_rows[0].offset, 0);
+        assert!(config.species[0].extra_rows[0].roles.is_empty());
+        assert_eq!(
+            config.priority_folders,
+            vec![PathBuf::from("/tmp/favorites")]
+        );
+        assert_eq!(config.allowed_app_classes[0].mode, WindowMode::FullWindow);
+        assert_eq!(
+            take_notice(&path)
+                .unwrap()
+                .map(|notice| matches!(notice, ConfigNotice::Migrated)),
+            Some(true)
+        );
+        assert_eq!(
+            load_or_create(&path).unwrap().config_version,
+            CURRENT_CONFIG_VERSION
+        );
+        assert!(take_notice(&path).unwrap().is_none());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn malformed_config_is_backed_up_before_defaults_are_written() {
+        let path = temp_config_path("malformed");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{invalid json").unwrap();
+        let config = load_or_create(&path).unwrap();
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(
+            fs::read(path.with_file_name("config.json.bak")).unwrap(),
+            b"{invalid json"
+        );
+        assert!(matches!(
+            take_notice(&path).unwrap(),
+            Some(ConfigNotice::BackedUp(_))
+        ));
+        assert_eq!(load_or_create(&path).unwrap().fps, 30);
+        fs::write(&path, b"{another invalid file").unwrap();
+        load_or_create(&path).unwrap();
+        assert_eq!(
+            fs::read(path.with_file_name("config.json.bak")).unwrap(),
+            b"{invalid json"
+        );
+        assert_eq!(
+            fs::read(path.with_file_name("config.json.bak.1")).unwrap(),
+            b"{another invalid file"
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unknown_fields_in_current_version_are_ignored_without_rewrite() {
+        let mut raw = serde_json::to_value(Config::default()).unwrap();
+        raw.as_object_mut()
+            .unwrap()
+            .insert("future_option".into(), Value::Bool(true));
+        raw["species"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("future_species_option".into(), Value::Bool(true));
+        let (config, migrated) = Config::migrate(raw).unwrap();
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+        assert!(!migrated);
+    }
+
+    #[test]
+    fn unsupported_version_is_backed_up() {
+        let path = temp_config_path("future-version");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut future = serde_json::to_value(Config::default()).unwrap();
+        future["config_version"] = Value::from(CURRENT_CONFIG_VERSION + 1);
+        let bytes = serde_json::to_vec(&future).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            load_or_create(&path).unwrap().config_version,
+            CURRENT_CONFIG_VERSION
+        );
+        assert_eq!(
+            fs::read(path.with_file_name("config.json.bak")).unwrap(),
+            bytes
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -17,11 +17,22 @@ impl Default for BehaviorArchetype {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SpriteRow {
     pub offset: i8,
     pub glyphs: String,
     #[serde(default)]
     pub roles: String,
+}
+
+impl Default for SpriteRow {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            glyphs: String::new(),
+            roles: String::new(),
+        }
+    }
 }
 
 fn default_visual_scale() -> f32 {
@@ -151,12 +162,24 @@ pub struct WindowPool {
     pub is_minimized: bool,
 }
 #[derive(Debug, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub fps: u32,
     pub total_fish: usize,
     pub cursor_flee_radius: f32,
     pub base_dive_probability: f32,
     pub desktop_path: String,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            fps: 30,
+            total_fish: 75,
+            cursor_flee_radius: 90.0,
+            base_dive_probability: 0.4,
+            desktop_path: "~/Desktop".into(),
+        }
+    }
 }
 impl Config {
     pub fn validate(&self) -> Result<(), &'static str> {
