@@ -81,6 +81,10 @@ enum Key {
     Resume,
     ConfigMigrated,
     ConfigBackedUp,
+    PrioritizeFrequent,
+    PriorityKeywords,
+    IgnoredKeywords,
+    KeywordHint,
 }
 
 const TEXT: &[(&str, &str)] = &[
@@ -169,7 +173,28 @@ const TEXT: &[(&str, &str)] = &[
         "Old configuration was backed up to",
         "Đã sao lưu cấu hình cũ vào",
     ),
+    ("Prioritize frequently used apps & folders", "Ưu tiên ứng dụng & thư mục hay dùng"),
+    ("Priority keywords", "Từ khóa ưu tiên"),
+    ("Ignored keywords", "Từ khóa bỏ qua"),
+    ("Separate keywords with commas, for example: code, terminal, explorer", "Phân tách từ khóa bằng dấu phẩy, ví dụ: code, terminal, explorer"),
 ];
+
+fn parse_keywords(text: &str) -> Vec<String> {
+    let mut keywords = Vec::new();
+    for keyword in text
+        .split(',')
+        .map(str::trim)
+        .filter(|keyword| !keyword.is_empty())
+    {
+        if !keywords
+            .iter()
+            .any(|item: &String| item.eq_ignore_ascii_case(keyword))
+        {
+            keywords.push(keyword.to_owned());
+        }
+    }
+    keywords
+}
 
 struct I18n<'a>(&'a str);
 impl I18n<'_> {
@@ -420,6 +445,8 @@ struct FishUi {
     tab: usize,
     selected: usize,
     custom_class: String,
+    priority_keywords_input: String,
+    ignored_keywords_input: String,
     detected_classes: Vec<String>,
     status: Option<Status>,
     last_notice_check: Instant,
@@ -438,6 +465,8 @@ impl FishUi {
             Err(error) => Some(Status::Error(error.to_string())),
         };
         Ok(Self {
+            priority_keywords_input: config.priority_keywords.join(", "),
+            ignored_keywords_input: config.ignored_keywords.join(", "),
             config,
             path,
             tab: 0,
@@ -544,6 +573,30 @@ impl FishUi {
 
     fn apps(&mut self, ui: &mut egui::Ui) {
         let t = I18n(&self.config.language);
+        ui.checkbox(
+            &mut self.config.prioritize_frequent_targets,
+            t.tr(Key::PrioritizeFrequent),
+        );
+        ui.horizontal(|ui| {
+            ui.label(t.tr(Key::PriorityKeywords));
+            if ui
+                .text_edit_singleline(&mut self.priority_keywords_input)
+                .changed()
+            {
+                self.config.priority_keywords = parse_keywords(&self.priority_keywords_input);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(t.tr(Key::IgnoredKeywords));
+            if ui
+                .text_edit_singleline(&mut self.ignored_keywords_input)
+                .changed()
+            {
+                self.config.ignored_keywords = parse_keywords(&self.ignored_keywords_input);
+            }
+        });
+        ui.small(t.tr(Key::KeywordHint));
+        ui.separator();
         ui.heading(t.tr(Key::DetectedApps));
         if self.detected_classes.is_empty() {
             ui.label(t.tr(Key::NoApps));
@@ -1159,12 +1212,20 @@ mod tests {
     use super::*;
     #[test]
     fn both_languages_have_every_translation() {
-        assert_eq!(TEXT.len(), Key::ConfigBackedUp as usize + 1);
+        assert_eq!(TEXT.len(), Key::KeywordHint as usize + 1);
         for index in 0..TEXT.len() {
             assert!(!TEXT[index].0.trim().is_empty(), "English key {index}");
             assert!(!TEXT[index].1.trim().is_empty(), "Vietnamese key {index}");
         }
         assert_eq!(I18n("en").tr(Key::Aquarium), "Aquarium & Species");
         assert_eq!(I18n("vi").tr(Key::Aquarium), "Bể Cá & Loài");
+        assert_eq!(
+            I18n("en").tr(Key::PrioritizeFrequent),
+            "Prioritize frequently used apps & folders"
+        );
+        assert_eq!(
+            I18n("vi").tr(Key::PrioritizeFrequent),
+            "Ưu tiên ứng dụng & thư mục hay dùng"
+        );
     }
 }

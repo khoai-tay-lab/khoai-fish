@@ -21,6 +21,10 @@ fn default_config_version() -> u32 {
     CURRENT_CONFIG_VERSION
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowMode {
     FullWindow,
@@ -166,6 +170,12 @@ pub struct AppConfig {
     pub species: Vec<SpeciesConfig>,
     pub allowed_app_classes: Vec<AllowedAppClass>,
     pub priority_folders: Vec<PathBuf>,
+    #[serde(default = "default_true")]
+    pub prioritize_frequent_targets: bool,
+    #[serde(default)]
+    pub priority_keywords: Vec<String>,
+    #[serde(default)]
+    pub ignored_keywords: Vec<String>,
     pub autostart: bool,
     pub cursor_flee_radius: f32,
     pub base_dive_probability: f32,
@@ -192,6 +202,9 @@ impl Default for AppConfig {
             species,
             allowed_app_classes: Vec::new(),
             priority_folders: Vec::new(),
+            prioritize_frequent_targets: true,
+            priority_keywords: Vec::new(),
+            ignored_keywords: Vec::new(),
             autostart: true,
             cursor_flee_radius: 90.0,
             base_dive_probability: 0.4,
@@ -653,8 +666,17 @@ mod tests {
     fn older_config_without_pause_field_loads_unpaused() {
         let mut value = serde_json::to_value(AppConfig::default()).unwrap();
         value.as_object_mut().unwrap().remove("paused");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("prioritize_frequent_targets");
+        value.as_object_mut().unwrap().remove("priority_keywords");
+        value.as_object_mut().unwrap().remove("ignored_keywords");
         let config: AppConfig = serde_json::from_value(value).unwrap();
         assert!(!config.paused);
+        assert!(config.prioritize_frequent_targets);
+        assert!(config.priority_keywords.is_empty());
+        assert!(config.ignored_keywords.is_empty());
     }
 
     #[test]

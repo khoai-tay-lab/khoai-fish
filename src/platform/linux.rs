@@ -1559,6 +1559,32 @@ impl LinuxOverlay {
             .filter(|&id| id != 0 && id != self.root && id != self.window)
             .map(u64::from))
     }
+
+    pub fn class_for_window(&self, id: u64) -> Result<Option<String>> {
+        let read = || -> Result<Option<String>> {
+            let value = self
+                .conn
+                .get_property(
+                    false,
+                    id as u32,
+                    AtomEnum::WM_CLASS,
+                    AtomEnum::STRING,
+                    0,
+                    256,
+                )?
+                .reply()?
+                .value;
+            Ok(value
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .last()
+                .map(|part| String::from_utf8_lossy(part).to_lowercase()))
+        };
+        match read() {
+            Err(error) if vanished_window(error.as_ref()) => Ok(None),
+            result => result,
+        }
+    }
 }
 impl OverlayRenderer for LinuxOverlay {
     fn bounds(&self) -> Rect {
@@ -2882,10 +2908,14 @@ impl FileWatcher for DesktopWatcher {
                     refresh = true;
                 }
                 EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                    result.extend(event.paths.into_iter().map(FileEvent::Modified));
                     result.push(FileEvent::Changed);
                     refresh = true;
                 }
-                EventKind::Modify(_) => result.push(FileEvent::Changed),
+                EventKind::Modify(_) => {
+                    result.extend(event.paths.into_iter().map(FileEvent::Modified));
+                    result.push(FileEvent::Changed);
+                }
                 _ => {}
             }
         }

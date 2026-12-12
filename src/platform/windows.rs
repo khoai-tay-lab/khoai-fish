@@ -26,7 +26,10 @@ use windows_sys::Win32::{
         Memory::{
             VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
         },
-        Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE},
+        Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+        },
     },
     UI::{
         Controls::{LVIR_BOUNDS, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW},
@@ -56,12 +59,12 @@ fn shell_container(desktop: &Path, label: &str, index: usize) -> PathBuf {
     for byte in identity.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
     }
-    desktop.join(format!(".khoai-fish-shell-{hash:016x}"))
+    desktop.join(format!("khoai-fish-shell-{hash:016x}"))
 }
 
 pub fn is_shell_container(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with(".khoai-fish-shell-"))
+        .is_some_and(|name| name.to_string_lossy().starts_with("khoai-fish-shell-"))
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -278,6 +281,33 @@ impl WindowsOverlay {
 
     pub fn set_debug_windows(&mut self, enabled: bool) {
         self.debug_windows = enabled;
+    }
+
+    pub fn class_for_window(&self, id: u64) -> Option<String> {
+        let hwnd = id as usize as HWND;
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !process.is_null() {
+                    let mut name = vec![0u16; 1024];
+                    let mut length = name.len() as u32;
+                    let found =
+                        QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut length) != 0;
+                    CloseHandle(process);
+                    if found {
+                        let path =
+                            PathBuf::from(String::from_utf16_lossy(&name[..length as usize]));
+                        if let Some(stem) = path.file_stem() {
+                            return Some(stem.to_string_lossy().to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        let class = window_class(hwnd);
+        (!class.is_empty()).then(|| class.to_lowercase())
     }
 
     fn font(&mut self, height: i32) -> Result<HGDIOBJ> {
@@ -891,14 +921,22 @@ impl WindowsWatcher {
 impl FileWatcher for WindowsWatcher {
     fn events(&mut self) -> Result<Vec<FileEvent>> {
         let mut changed = false;
+        let mut modified = Vec::new();
         while let Ok(event) = self.events.try_recv() {
-            changed |= event.is_ok();
+            if let Ok(event) = event {
+                changed = true;
+                if matches!(
+                    event.kind,
+                    notify::EventKind::Modify(_) | notify::EventKind::Create(_)
+                ) {
+                    modified.extend(event.paths.into_iter().map(FileEvent::Modified));
+                }
+            }
         }
-        Ok(if changed {
-            vec![FileEvent::Changed]
-        } else {
-            Vec::new()
-        })
+        if changed {
+            modified.push(FileEvent::Changed);
+        }
+        Ok(modified)
     }
 }
 

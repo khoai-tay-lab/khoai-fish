@@ -3,6 +3,33 @@ pub const FOOD_LIFETIME: f32 = 20.;
 const FOOD_GRAVITY: f32 = 190.;
 const FORAGE_SPEED_MULTIPLIER: f32 = 1.85;
 
+pub fn migration_weight(base: f32, usage_multiplier: f32, manual_multiplier: f32) -> f32 {
+    (base.max(0.0) * usage_multiplier.max(0.0) * manual_multiplier.max(0.0)).clamp(0.01, 100.0)
+}
+
+pub fn weighted_index(weights: &[f32], roll: f32) -> Option<usize> {
+    let total: f32 = weights
+        .iter()
+        .copied()
+        .filter(|weight| weight.is_finite() && *weight > 0.0)
+        .sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut draw = roll.clamp(0.0, 1.0 - f32::EPSILON) * total;
+    for (index, &weight) in weights.iter().enumerate() {
+        if weight.is_finite() && weight > 0.0 {
+            if draw < weight {
+                return Some(index);
+            }
+            draw -= weight;
+        }
+    }
+    weights
+        .iter()
+        .rposition(|weight| weight.is_finite() && *weight > 0.0)
+}
+
 #[derive(Clone, Copy)]
 pub struct BehaviorProfile {
     pub cohesion: f32,
@@ -419,6 +446,17 @@ pub fn at_exit(f: &Fish, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_selection_prefers_priority_without_excluding_ordinary_targets() {
+        let ordinary = migration_weight(1.0, 1.0, 1.0);
+        let frequent = migration_weight(1.0, 3.0, 1.0);
+        let pinned = migration_weight(1.0, 3.0, 3.0);
+        assert_eq!(weighted_index(&[ordinary, frequent, pinned], 0.05), Some(0));
+        assert_eq!(weighted_index(&[ordinary, frequent, pinned], 0.2), Some(1));
+        assert_eq!(weighted_index(&[ordinary, frequent, pinned], 0.8), Some(2));
+        assert_eq!(weighted_index(&[], 0.5), None);
+    }
     fn fish_at(id: usize, x: f32, y: f32, owner: u64, path: &str) -> Fish {
         Fish {
             id,

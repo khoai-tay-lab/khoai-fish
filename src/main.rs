@@ -14,6 +14,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             config::{self, SpeciesConfig},
             daemon,
             types::Species,
+            usage,
             world::World,
         },
         platform::{
@@ -110,6 +111,11 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             .unwrap_or_else(|_| user_home.clone()),
     );
     world.set_preferred_folders(&app_config.priority_folders, &[]);
+    world.set_usage_rules(
+        app_config.prioritize_frequent_targets,
+        &app_config.priority_keywords,
+        &app_config.ignored_keywords,
+    );
     let state_path = daemon::state_path()?;
     let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
         let mut paths = scan_desktop(&desktop)?;
@@ -142,6 +148,8 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     let mut last_scan = previous;
     let mut last_state_save = previous;
     let mut last_activity = previous;
+    let mut last_usage_sample = previous - Duration::from_secs(5);
+    let mut last_class_refresh = previous - Duration::from_secs(2);
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
         let mut changed_config = false;
@@ -177,6 +185,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                         match replacement {
                             Ok(replacement) => {
                                 if let Some(mut replacement) = replacement {
+                                    replacement.inherit_usage(&world);
                                     replacement.set_virtual_home(home.clone());
                                     replacement.set_home_directory(user_home.clone());
                                     replacement.set_containers(scan_containers()?);
@@ -198,6 +207,11 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                                 let mut bookmarks = preferred.bookmarks.clone();
                                 bookmarks.extend(next.priority_folders.iter().cloned());
                                 world.set_preferred_folders(&bookmarks, &preferred.starred);
+                                world.set_usage_rules(
+                                    next.prioritize_frequent_targets,
+                                    &next.priority_keywords,
+                                    &next.ignored_keywords,
+                                );
                                 world.set_containers(scan_containers()?);
                                 overlay.set_allowed_app_classes(&next.allowed_app_classes);
                                 overlay.set_paused(next.paused)?;
@@ -227,7 +241,21 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         }
         for e in watcher.events()? {
             match e {
-                FileEvent::Open(p) => world.opened(&p),
+                FileEvent::Open(p) => {
+                    world.opened(&p);
+                    if let Some(parent) = p.parent() {
+                        world.record_folder_usage(parent, usage::unix_time());
+                    }
+                }
+                FileEvent::Modified(p) => {
+                    let folder = if p.is_dir() {
+                        p.as_path()
+                    } else {
+                        p.parent().unwrap_or(&desktop)
+                    };
+                    world.record_folder_usage(folder, usage::unix_time());
+                    dirty = true;
+                }
                 FileEvent::Removed(p) => {
                     world.removed(&p);
                     dirty = true;
@@ -257,17 +285,51 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         if overlay.windows_due() {
             let pools = overlay.windows(&desktop, &world.containers)?;
             let new_active = overlay.active_path()?;
+            let classes = if last_class_refresh.elapsed() >= Duration::from_secs(2) {
+                let mut classes = std::collections::HashMap::new();
+                for pool in &pools {
+                    if let Some(class) = overlay.class_for_window(pool.window_id)? {
+                        classes.insert(pool.window_id, class);
+                    }
+                }
+                last_class_refresh = start;
+                Some(classes)
+            } else {
+                None
+            };
             world.sync_pools(pools, overlay.bounds());
+            if let Some(classes) = classes {
+                world.set_window_classes(classes);
+            }
             world.set_desktop_work_rect(overlay.desktop_work_rect());
             world.sync_visibility(overlay.stacking());
             if new_active != active {
                 if let Some(p) = &new_active {
                     if p.is_file() {
                         world.opened(p);
+                        if let Some(parent) = p.parent() {
+                            world.record_folder_usage(parent, usage::unix_time());
+                        }
                     }
                 }
                 active = new_active;
             }
+        }
+        if last_usage_sample.elapsed() >= Duration::from_secs(5) {
+            if let Some(id) = input.active_window_id {
+                let folder = world
+                    .pools
+                    .iter()
+                    .find(|pool| pool.window_id == id && pool.target_path != desktop)
+                    .map(|pool| pool.target_path.clone());
+                if let Some(path) = folder {
+                    world.record_folder_usage(&path, usage::unix_time());
+                }
+                if let Some(class) = overlay.class_for_window(id)? {
+                    world.record_app_usage(&class, usage::unix_time());
+                }
+            }
+            last_usage_sample = start;
         }
         world.set_active_interaction(input.active_window_id, input.cursor);
         for (x, y, time) in input.clicks {
@@ -281,6 +343,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             remaining -= dt;
         }
         if last_state_save.elapsed() >= Duration::from_secs(60) {
+            world.refresh_usage_weights();
             world.save_state_if_changed(&state_path)?;
             last_state_save = Instant::now();
         }
@@ -308,13 +371,14 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             config::{self, SpeciesConfig},
             daemon,
             types::Species,
+            usage,
             world::World,
         },
         platform::{
             windows::{
                 desktop_icons, is_shell_container, scan_desktop, WindowsOverlay, WindowsWatcher,
             },
-            FileWatcher, OverlayRenderer, WindowTracker,
+            FileEvent, FileWatcher, OverlayRenderer, WindowTracker,
         },
     };
     use notify::{RecursiveMode, Watcher};
@@ -390,6 +454,11 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     world.enable_resize_ejection = app_config.enable_resize_ejection;
     world.set_home_directory(user_home);
     world.set_preferred_folders(&app_config.priority_folders, &[]);
+    world.set_usage_rules(
+        app_config.prioritize_frequent_targets,
+        &app_config.priority_keywords,
+        &app_config.ignored_keywords,
+    );
     let mut initial_paths = scan_desktop(&desktop)?;
     let initial_icons = desktop_icons(&desktop, &initial_paths);
     let mut shell_paths = Vec::new();
@@ -424,6 +493,8 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     let mut last_state_save = previous;
     let mut dirty = false;
     let mut active_shell_paths = Vec::new();
+    let mut last_usage_sample = previous - Duration::from_secs(5);
+    let mut last_class_refresh = previous - Duration::from_secs(2);
     loop {
         let start = Instant::now();
         let mut config_changed = false;
@@ -447,6 +518,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                             desktop.clone(),
                             overlay.bounds(),
                         )?;
+                        replacement.inherit_usage(&world);
                         replacement.set_home_directory(
                             std::env::var_os("USERPROFILE")
                                 .map(PathBuf::from)
@@ -472,6 +544,11 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                         world.bubbles.clear();
                     }
                     world.set_preferred_folders(&next.priority_folders, &[]);
+                    world.set_usage_rules(
+                        next.prioritize_frequent_targets,
+                        &next.priority_keywords,
+                        &next.ignored_keywords,
+                    );
                     overlay.set_allowed_app_classes(&next.allowed_app_classes);
                     overlay.set_paused(next.paused);
                     app_config = next;
@@ -491,7 +568,30 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             continue;
         }
         world.advance_feeding(elapsed);
-        dirty |= !watcher.events()?.is_empty();
+        for event in watcher.events()? {
+            match event {
+                FileEvent::Open(path) => {
+                    world.opened(&path);
+                    if let Some(parent) = path.parent() {
+                        world.record_folder_usage(parent, usage::unix_time());
+                    }
+                }
+                FileEvent::Modified(path) => {
+                    let folder = if path.is_dir() {
+                        path.as_path()
+                    } else {
+                        path.parent().unwrap_or(&desktop)
+                    };
+                    world.record_folder_usage(folder, usage::unix_time());
+                    dirty = true;
+                }
+                FileEvent::Removed(path) => {
+                    world.removed(&path);
+                    dirty = true;
+                }
+                FileEvent::Changed => dirty = true,
+            }
+        }
         if dirty && last_scan.elapsed() >= Duration::from_secs(1) {
             let mut paths = scan_desktop(&desktop)?;
             paths.extend(shell_paths.iter().cloned());
@@ -516,6 +616,18 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         }
         if last_windows.elapsed() >= Duration::from_millis(150) {
             let pools = overlay.windows(&desktop, &world.containers)?;
+            let classes = if last_class_refresh.elapsed() >= Duration::from_secs(2) {
+                let mut classes = std::collections::HashMap::new();
+                for pool in &pools {
+                    if let Some(class) = overlay.class_for_window(pool.window_id) {
+                        classes.insert(pool.window_id, class);
+                    }
+                }
+                last_class_refresh = start;
+                Some(classes)
+            } else {
+                None
+            };
             let mut open_shell: Vec<_> = pools
                 .iter()
                 .filter(|pool| is_shell_container(&pool.target_path))
@@ -531,8 +643,27 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                 world.set_containers(paths);
             }
             world.sync_pools(pools, overlay.bounds());
+            if let Some(classes) = classes {
+                world.set_window_classes(classes);
+            }
             world.sync_visibility(overlay.stacking());
             last_windows = start;
+        }
+        if last_usage_sample.elapsed() >= Duration::from_secs(5) {
+            if let Some(id) = input.active_window_id {
+                let folder = world
+                    .pools
+                    .iter()
+                    .find(|pool| pool.window_id == id && pool.target_path != desktop)
+                    .map(|pool| pool.target_path.clone());
+                if let Some(path) = folder {
+                    world.record_folder_usage(&path, usage::unix_time());
+                }
+                if let Some(class) = overlay.class_for_window(id) {
+                    world.record_app_usage(&class, usage::unix_time());
+                }
+            }
+            last_usage_sample = start;
         }
         world.set_active_interaction(input.active_window_id, input.cursor);
         for (x, y, time) in input.clicks {
@@ -546,6 +677,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             remaining -= dt;
         }
         if last_state_save.elapsed() >= Duration::from_secs(60) {
+            world.refresh_usage_weights();
             world.save_state_if_changed(&state_path)?;
             last_state_save = Instant::now();
         }

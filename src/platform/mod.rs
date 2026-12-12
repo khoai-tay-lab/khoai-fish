@@ -14,6 +14,7 @@ pub struct Input {
 pub enum FileEvent {
     Open(PathBuf),
     Changed,
+    Modified(PathBuf),
     Removed(PathBuf),
 }
 pub trait OverlayRenderer {

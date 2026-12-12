@@ -79,11 +79,11 @@ The single `khoai-fish` executable opens the GUI by default and runs the aquariu
 | Tab | Controls |
 | --- | --- |
 | Aquarium & Species | Swimming preview; name, count, size, speed, archetype, active hours, head/body/tail glyphs, and RGBA colors. |
-| Apps & Folders | Detected and custom window classes, `FullWindow` or `TitlebarOnly` mode, and priority folders selected with a native dialog. |
+| Apps & Folders | Detected and custom window classes, `FullWindow` or `TitlebarOnly` mode, priority folders, usage weighting, and priority or ignored keywords. |
 | Effects | FPS, idle delay, feeding, bubbles, resize ejection, cursor radius, and dive probability. |
 | System & Update | Desktop path, session autostart, live Running/Paused/Stopped status, Save Config, Pause/Resume, Start/Stop Aquarium, and a link to the latest release. |
 
-**VI / EN** switches the app language immediately. **Save Config** atomically writes JSON and hot-reloads the daemon without clearing fish state. **Pause/Resume** hides and freezes the aquarium or resumes it through the persisted `paused` setting. **Stop/Start Aquarium** saves configuration, then stops the daemon while preserving state or starts it again. **Save & Apply (Reset)** opens a bilingual confirmation dialog; confirming clears the persisted fish state and spawns a fresh population, while canceling leaves both files unchanged. Direct JSON edits still hot-reload in the Linux daemon through `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
+**VI / EN** switches the app language immediately. **Save Config** atomically writes JSON and hot-reloads the daemon without clearing fish state. **Pause/Resume** hides and freezes the aquarium or resumes it through the persisted `paused` setting. **Stop/Start Aquarium** saves configuration, then stops the daemon while preserving state or starts it again. **Save & Apply (Reset)** opens a bilingual confirmation dialog; confirming clears the persisted fish state and spawns a fresh population, while canceling leaves both files unchanged. Direct JSON edits hot-reload on both platforms through `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
 
 ### Direct JSON editing
 
@@ -94,11 +94,13 @@ The file is created with 12 default species and settings on first launch:
 | Linux | `~/.config/khoai-fish/config.json` |
 | Windows | `%APPDATA%\khoai-fish\config.json` |
 
-Edit and save this file directly to hot-reload a running **Linux** aquarium. A corrupt or incompatible file is backed up before defaults are loaded. Top-level fields include `config_version`, `language` (`vi` or `en`), `fps`, `idle_sleep_secs`, `paused` (default `false`), `enable_feeding`, `enable_bubbles`, `enable_resize_ejection`, `species`, `allowed_app_classes`, `priority_folders`, `autostart`, `desktop_path`, `cursor_flee_radius`, and `base_dive_probability`.
+Edit and save this file directly to hot-reload a running aquarium. A corrupt or incompatible file is backed up before defaults are loaded. Top-level fields include `config_version`, `language` (`vi` or `en`), `fps`, `idle_sleep_secs`, `paused` (default `false`), `enable_feeding`, `enable_bubbles`, `enable_resize_ejection`, `species`, `allowed_app_classes`, `priority_folders`, `prioritize_frequent_targets` (default `true`), `priority_keywords`, `ignored_keywords`, `autostart`, `desktop_path`, `cursor_flee_radius`, and `base_dive_probability`.
 
 `config_version` is currently `1`. Older files are migrated with missing fields filled from defaults; existing species, colors, glyphs, app classes, and priority folders are retained. If a file cannot be parsed or migrated, the app copies it to `config.json.bak` (or a numbered backup if one already exists), writes a default config, and shows a bilingual notice in the GUI.
 
 Each species sets `name`, `count`, `archetype`, `scale`, `speed`, an `active_hours` pair, head/body/tail glyph strings, and RGBA head/body/tail/accent colors. Hours use local time: start inclusive, end exclusive, equal hours active all day, and overnight ranges supported. Scale is 0.5–2.0; speed is multiplied by 25 for screen pixels per second. The combined sprite is limited to 12 characters. Optional `extra_rows` and `flare_sprite` preserve legacy sprite detail. At least one species must use an archetype other than `PatrolPredator`. `allowed_app_classes` selects `FullWindow` or `TitlebarOnly` by class; `priority_folders` adds weighted destinations beside detected bookmarks and starred folders.
+
+Focused app windows and opened or modified folders accrue usage scores in `state.json`. Scores decay with a seven-day half-life and retain the top 64 targets. Migration weights combine existing folder preferences, recent usage, and keyword rules. Priority keywords boost matching targets; ignored keywords reduce their weight while leaving occasional visits possible. Disabling `prioritize_frequent_targets` stops usage scores from affecting migration.
 
 ### Behavior archetypes
 
