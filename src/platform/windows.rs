@@ -31,7 +31,7 @@ use windows_sys::Win32::{
             COINIT_APARTMENTTHREADED, STGM_READ,
         },
         Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory},
-        LibraryLoader::GetModuleHandleW,
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
         Memory::{
             VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
         },
@@ -41,7 +41,8 @@ use windows_sys::Win32::{
         },
     },
     UI::{
-        Controls::{LVIR_BOUNDS, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW},
+        Controls::{LVIR_ICON, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW},
+        HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         Input::KeyboardAndMouse::*,
         Shell::ShellLink,
         WindowsAndMessaging::*,
@@ -50,6 +51,25 @@ use windows_sys::Win32::{
 
 pub const OVERLAY_CLASS: &str = "KhoaiFishOverlay";
 const MASK_SIZE: i32 = 96;
+
+pub fn set_process_dpi_awareness() {
+    unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        let per_monitor = if user32.is_null() {
+            None
+        } else {
+            GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr())
+        };
+        let aware = per_monitor.is_some_and(|function| {
+            let set_awareness: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+                std::mem::transmute(function);
+            set_awareness(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0
+        });
+        if !aware {
+            SetProcessDPIAware();
+        }
+    }
+}
 
 struct ShutdownState {
     path: PathBuf,
@@ -456,7 +476,6 @@ pub struct WindowsOverlay {
 impl WindowsOverlay {
     pub fn new() -> Result<Self> {
         unsafe {
-            SetProcessDPIAware();
             let bounds = virtual_bounds();
             let frame = Dib::new(bounds.w, bounds.h)?;
             let mask = Dib::new(MASK_SIZE, MASK_SIZE)?;
@@ -1418,7 +1437,7 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
             let screen = virtual_bounds();
             for index in 0..count.min(i32::MAX as usize) {
                 let mut item_rect = RECT {
-                    left: LVIR_BOUNDS as i32,
+                    left: LVIR_ICON as i32,
                     top: 0,
                     right: 0,
                     bottom: 0,
@@ -1555,9 +1574,13 @@ pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
                     }
                 }
                 icons.identities.insert(path.clone(), id);
-                icons
-                    .positions
-                    .insert(path, (rect.x + rect.w / 2, rect.y + rect.h / 2));
+                icons.positions.insert(
+                    path,
+                    (
+                        rect.x + rect.w / 2 - screen.x,
+                        rect.y + rect.h / 2 - screen.y,
+                    ),
+                );
             }
         }
         VirtualFreeEx(process, remote, 0, MEM_RELEASE);

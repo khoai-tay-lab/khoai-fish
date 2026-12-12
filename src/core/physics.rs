@@ -4,13 +4,6 @@ pub const FOOD_LIFETIME: f32 = 120.;
 const FOOD_DAMPING: f32 = 4.5;
 const FORAGE_SPEED_MULTIPLIER: f32 = 1.8;
 const MAX_TURN_RATE: f32 = 3.2;
-pub const ACTIVE_EMERGENCE_PROBABILITY: f32 = 0.90;
-pub const ACTIVE_DESKTOP_ENTRY_PROBABILITY: f32 = 0.10;
-
-pub fn should_emerge_on_active_check(roll: f32) -> bool {
-    roll < ACTIVE_EMERGENCE_PROBABILITY
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct PosteriorEvidence {
     pub visit_score: f32,
@@ -49,6 +42,28 @@ pub fn normalized_posteriors(candidates: &[PosteriorEvidence]) -> Vec<f32> {
         return vec![0.0; candidates.len()];
     }
     weights.into_iter().map(|weight| weight / total).collect()
+}
+
+pub fn habitat_posteriors(candidates: &[PosteriorEvidence], active: bool) -> Vec<f32> {
+    let conditional = normalized_posteriors(candidates);
+    if conditional.iter().all(|probability| *probability == 0.0) {
+        return std::iter::once(1.0)
+            .chain(std::iter::repeat_n(0.0, candidates.len()))
+            .collect();
+    }
+    const DESKTOP_PRIOR: f32 = 0.5;
+    let desktop_time = if active { 0.90 } else { 0.10 };
+    let container_time = 1.0 - desktop_time;
+    let desktop_weight = DESKTOP_PRIOR * desktop_time;
+    let container_weight = (1.0 - DESKTOP_PRIOR) * container_time;
+    let normalizer = desktop_weight + container_weight;
+    std::iter::once(desktop_weight / normalizer)
+        .chain(
+            conditional
+                .into_iter()
+                .map(|probability| probability * container_weight / normalizer),
+        )
+        .collect()
 }
 
 pub fn weighted_index(weights: &[f32], roll: f32) -> Option<usize> {
@@ -136,6 +151,24 @@ pub fn update_facing(fish: &mut Fish) {
     if fish.vx < -12. {
         fish.facing_left = true;
     }
+}
+
+pub fn portal_capture(from: (f32, f32), to: (f32, f32), bounds: Rect) -> bool {
+    let center = bounds.center();
+    let radius = (bounds.w as f32 * 0.5)
+        .hypot(bounds.h as f32 * 0.5)
+        .max(24.0);
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq > 0.0 {
+        ((center.0 - from.0) * dx + (center.1 - from.1) * dy) / length_sq
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    bounds.contains(to.0, to.1)
+        || (from.0 + t * dx - center.0).hypot(from.1 + t * dy - center.1) <= radius
 }
 
 pub struct Neighbors<'a> {
@@ -596,6 +629,44 @@ mod tests {
         assert_eq!(weighted_index(&posterior, 0.0), Some(0));
         assert_eq!(weighted_index(&posterior, 0.9), Some(1));
     }
+
+    #[test]
+    fn desktop_share_follows_active_hours() {
+        let folders = [PosteriorEvidence {
+            visit_score: 30.0,
+            recency_rank: Some(0),
+            current_fish: 0,
+            max_capacity: 64,
+            distance: 300.0,
+        }];
+        let active = habitat_posteriors(&folders, true);
+        let inactive = habitat_posteriors(&folders, false);
+        assert!((active.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((inactive.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!((active[0] - 0.90).abs() < 1e-6);
+        assert!((inactive[0] - 0.10).abs() < 1e-6);
+        assert_eq!(habitat_posteriors(&[], false), vec![1.0]);
+    }
+
+    #[test]
+    fn portal_capture_accepts_icon_area_and_crossing_at_physical_pixels() {
+        let icon = Rect {
+            x: 100,
+            y: 100,
+            w: 40,
+            h: 40,
+        };
+        assert!(portal_capture((150.0, 120.0), (140.0, 120.0), icon));
+        assert!(portal_capture((80.0, 120.0), (160.0, 120.0), icon));
+        assert!(!portal_capture((80.0, 165.0), (160.0, 165.0), icon));
+        let wide_icon = Rect {
+            x: 100,
+            y: 100,
+            w: 84,
+            h: 84,
+        };
+        assert!(portal_capture((220.0, 142.0), (200.0, 142.0), wide_icon));
+    }
     fn fish_at(id: usize, x: f32, y: f32, owner: u64, path: &str) -> Fish {
         Fish {
             id,
@@ -612,7 +683,7 @@ mod tests {
             transition_cooldown: 0.,
             last_portal: None,
             decision_timer: 0.,
-            offscreen_migration_timer: 0.,
+            dwell_timer: 300.,
             facing_left: false,
             visual_phase: 0.,
             flare_timer: 0.,
@@ -620,8 +691,7 @@ mod tests {
             habitat_goal: HabitatGoal::Stay,
             target_food_id: None,
             was_active: false,
-            emergence_delay: None,
-            emergence_check_timer: 0.,
+            decision_delay: None,
         }
     }
 

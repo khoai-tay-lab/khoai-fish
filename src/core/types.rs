@@ -128,7 +128,7 @@ pub struct Fish {
     pub transition_cooldown: f32,
     pub last_portal: Option<PathBuf>,
     pub decision_timer: f32,
-    pub offscreen_migration_timer: f32,
+    pub dwell_timer: f32,
     pub facing_left: bool,
     pub visual_phase: f32,
     pub flare_timer: f32,
@@ -136,8 +136,7 @@ pub struct Fish {
     pub habitat_goal: HabitatGoal,
     pub target_food_id: Option<u64>,
     pub was_active: bool,
-    pub emergence_delay: Option<f32>,
-    pub emergence_check_timer: f32,
+    pub decision_delay: Option<f32>,
 }
 #[derive(Debug, Clone)]
 pub struct Food {

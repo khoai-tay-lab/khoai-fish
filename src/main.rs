@@ -720,6 +720,8 @@ fn run() -> platform::Result<()> {
     run_daemon(daemon_args)
 }
 fn main() {
+    #[cfg(target_os = "windows")]
+    platform::windows::set_process_dpi_awareness();
     if let Err(e) = run() {
         eprintln!("khoai-fish: {e}");
         std::process::exit(1);

@@ -1,6 +1,6 @@
 [package]
 name = "khoai-fish"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 
 [dependencies]
@@ -34,6 +34,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
 ] }
 
