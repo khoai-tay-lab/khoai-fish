@@ -82,9 +82,6 @@ enum Key {
     ConfigMigrated,
     ConfigBackedUp,
     PrioritizeFrequent,
-    PriorityKeywords,
-    IgnoredKeywords,
-    KeywordHint,
 }
 
 const TEXT: &[(&str, &str)] = &[
@@ -173,28 +170,8 @@ const TEXT: &[(&str, &str)] = &[
         "Old configuration was backed up to",
         "Đã sao lưu cấu hình cũ vào",
     ),
-    ("Prioritize frequently used apps & folders", "Ưu tiên ứng dụng & thư mục hay dùng"),
-    ("Priority keywords", "Từ khóa ưu tiên"),
-    ("Ignored keywords", "Từ khóa bỏ qua"),
-    ("Separate keywords with commas, for example: code, terminal, explorer", "Phân tách từ khóa bằng dấu phẩy, ví dụ: code, terminal, explorer"),
+    ("Prioritize recently visited apps & folders", "Ưu tiên ứng dụng & thư mục vừa truy cập"),
 ];
-
-fn parse_keywords(text: &str) -> Vec<String> {
-    let mut keywords = Vec::new();
-    for keyword in text
-        .split(',')
-        .map(str::trim)
-        .filter(|keyword| !keyword.is_empty())
-    {
-        if !keywords
-            .iter()
-            .any(|item: &String| item.eq_ignore_ascii_case(keyword))
-        {
-            keywords.push(keyword.to_owned());
-        }
-    }
-    keywords
-}
 
 struct I18n<'a>(&'a str);
 impl I18n<'_> {
@@ -445,11 +422,10 @@ struct FishUi {
     tab: usize,
     selected: usize,
     custom_class: String,
-    priority_keywords_input: String,
-    ignored_keywords_input: String,
-    detected_classes: Vec<String>,
+    detected_classes: Vec<khoai_fish::platform::AppWindowInfo>,
     status: Option<Status>,
     last_notice_check: Instant,
+    last_detection_refresh: Instant,
     confirm_apply: bool,
 }
 
@@ -465,8 +441,6 @@ impl FishUi {
             Err(error) => Some(Status::Error(error.to_string())),
         };
         Ok(Self {
-            priority_keywords_input: config.priority_keywords.join(", "),
-            ignored_keywords_input: config.ignored_keywords.join(", "),
             config,
             path,
             tab: 0,
@@ -475,6 +449,7 @@ impl FishUi {
             detected_classes: detect_window_classes(),
             status,
             last_notice_check: Instant::now(),
+            last_detection_refresh: Instant::now(),
             confirm_apply: false,
         })
     }
@@ -577,31 +552,13 @@ impl FishUi {
             &mut self.config.prioritize_frequent_targets,
             t.tr(Key::PrioritizeFrequent),
         );
-        ui.horizontal(|ui| {
-            ui.label(t.tr(Key::PriorityKeywords));
-            if ui
-                .text_edit_singleline(&mut self.priority_keywords_input)
-                .changed()
-            {
-                self.config.priority_keywords = parse_keywords(&self.priority_keywords_input);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(t.tr(Key::IgnoredKeywords));
-            if ui
-                .text_edit_singleline(&mut self.ignored_keywords_input)
-                .changed()
-            {
-                self.config.ignored_keywords = parse_keywords(&self.ignored_keywords_input);
-            }
-        });
-        ui.small(t.tr(Key::KeywordHint));
         ui.separator();
         ui.heading(t.tr(Key::DetectedApps));
         if self.detected_classes.is_empty() {
             ui.label(t.tr(Key::NoApps));
         }
-        for class in &self.detected_classes {
+        for app in &self.detected_classes {
+            let class = &app.class;
             let index = self
                 .config
                 .allowed_app_classes
@@ -609,7 +566,7 @@ impl FishUi {
                 .position(|app| app.class.eq_ignore_ascii_case(class));
             let mut enabled = index.is_some();
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut enabled, class).changed() {
+                if ui.checkbox(&mut enabled, &app.label).changed() {
                     if enabled {
                         self.config.allowed_app_classes.push(AllowedAppClass {
                             class: class.clone(),
@@ -665,7 +622,7 @@ impl FishUi {
                 !self
                     .detected_classes
                     .iter()
-                    .any(|class| class.eq_ignore_ascii_case(&app.class))
+                    .any(|detected| detected.class.eq_ignore_ascii_case(&app.class))
             })
         {
             ui.horizontal(|ui| {
@@ -903,6 +860,10 @@ fn mode_combo(ui: &mut egui::Ui, lang: &str, class: &str, mode: &mut WindowMode)
 
 impl eframe::App for FishUi {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.tab == 1 && self.last_detection_refresh.elapsed() >= Duration::from_secs(5) {
+            self.detected_classes = detect_window_classes();
+            self.last_detection_refresh = Instant::now();
+        }
         if self.last_notice_check.elapsed() >= Duration::from_millis(500) {
             if let Ok(Some(notice)) = config::take_notice(&self.path) {
                 self.status = Some(match notice {
@@ -1037,74 +998,17 @@ impl eframe::App for FishUi {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_window_classes() -> Vec<String> {
-    use x11rb::{
-        connection::Connection,
-        protocol::xproto::{AtomEnum, ConnectionExt as _},
-    };
-    let Ok((conn, screen)) = x11rb::connect(None) else {
-        return Vec::new();
-    };
-    let root = conn.setup().roots[screen].root;
-    let Some(tree) = conn
-        .query_tree(root)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-    else {
-        return Vec::new();
-    };
-    let mut found = BTreeSet::new();
-    for frame in tree.children {
-        let mut ids = vec![frame];
-        if let Some(children) = conn
-            .query_tree(frame)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-        {
-            ids.extend(children.children);
-        }
-        for id in ids {
-            if let Some(reply) = conn
-                .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-            {
-                if let Some(class) = reply
-                    .value
-                    .split(|byte| *byte == 0)
-                    .filter(|part| !part.is_empty())
-                    .last()
-                {
-                    found.insert(String::from_utf8_lossy(class).into_owned());
-                }
-            }
-        }
-    }
-    found.into_iter().collect()
+fn detect_window_classes() -> Vec<khoai_fish::platform::AppWindowInfo> {
+    khoai_fish::platform::linux::visible_applications().unwrap_or_default()
 }
 
 #[cfg(target_os = "windows")]
-fn detect_window_classes() -> Vec<String> {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW};
-    unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
-        let found = &mut *(data as *mut BTreeSet<String>);
-        let mut text = [0u16; 256];
-        let len = GetClassNameW(hwnd, text.as_mut_ptr(), text.len() as i32);
-        if len > 0 {
-            found.insert(String::from_utf16_lossy(&text[..len as usize]));
-        }
-        1
-    }
-    let mut found = BTreeSet::new();
-    unsafe {
-        EnumWindows(Some(collect), &mut found as *mut _ as isize);
-    }
-    found.into_iter().collect()
+fn detect_window_classes() -> Vec<khoai_fish::platform::AppWindowInfo> {
+    khoai_fish::platform::windows::visible_applications()
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn detect_window_classes() -> Vec<String> {
+fn detect_window_classes() -> Vec<khoai_fish::platform::AppWindowInfo> {
     Vec::new()
 }
 
@@ -1212,7 +1116,7 @@ mod tests {
     use super::*;
     #[test]
     fn both_languages_have_every_translation() {
-        assert_eq!(TEXT.len(), Key::KeywordHint as usize + 1);
+        assert_eq!(TEXT.len(), Key::PrioritizeFrequent as usize + 1);
         for index in 0..TEXT.len() {
             assert!(!TEXT[index].0.trim().is_empty(), "English key {index}");
             assert!(!TEXT[index].1.trim().is_empty(), "Vietnamese key {index}");
@@ -1221,11 +1125,11 @@ mod tests {
         assert_eq!(I18n("vi").tr(Key::Aquarium), "Bể Cá & Loài");
         assert_eq!(
             I18n("en").tr(Key::PrioritizeFrequent),
-            "Prioritize frequently used apps & folders"
+            "Prioritize recently visited apps & folders"
         );
         assert_eq!(
             I18n("vi").tr(Key::PrioritizeFrequent),
-            "Ưu tiên ứng dụng & thư mục hay dùng"
+            "Ưu tiên ứng dụng & thư mục vừa truy cập"
         );
     }
 }

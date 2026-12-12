@@ -1,12 +1,137 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const HALF_LIFE_SECS: f32 = 7.0 * 24.0 * 60.0 * 60.0;
 const MAX_ENTRIES: usize = 64;
+pub const RECENCY_HALF_LIFE_SECS: f32 = 1800.0;
+pub const RECENCY_FLOOR_WEIGHT: f32 = 0.1;
+
+pub fn recency_weight(last_visited: Option<u64>, now: u64) -> f32 {
+    let Some(last_visited) = last_visited else {
+        return RECENCY_FLOOR_WEIGHT;
+    };
+    let elapsed = now.saturating_sub(last_visited) as f32;
+    RECENCY_FLOOR_WEIGHT + (1.0 - RECENCY_FLOOR_WEIGHT) / (1.0 + elapsed / RECENCY_HALF_LIFE_SECS)
+}
+
+pub fn record_visit(visits: &mut HashMap<String, u64>, id: String, now: u64) -> bool {
+    if id.is_empty() || id.ends_with(':') || visits.get(&id).is_some_and(|last| *last == now) {
+        return false;
+    }
+    visits.insert(id, now);
+    if visits.len() > MAX_ENTRIES {
+        let mut ranked: Vec<_> = visits
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        visits.retain(|key, _| ranked[..MAX_ENTRIES].iter().any(|(kept, _)| kept == key));
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            let value = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+            output.push(value);
+            index += 3;
+        } else {
+            output.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(output).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_target(path: &Path) -> Option<PathBuf> {
+    if path
+        .extension()
+        .is_none_or(|extension| extension != "desktop")
+    {
+        return None;
+    }
+    let contents = fs::read_to_string(path).ok()?;
+    for line in contents.lines() {
+        let line = line.trim();
+        let raw = line
+            .strip_prefix("URL=")
+            .or_else(|| line.strip_prefix("Exec="));
+        let Some(raw) = raw else { continue };
+        let target = if let Some(uri) = raw.strip_prefix("file://") {
+            percent_decode(uri)?
+        } else if line.starts_with("Exec=") {
+            let mut words = Vec::new();
+            let mut word = String::new();
+            let mut quote = None;
+            for ch in raw.chars() {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() && (ch == '\'' || ch == '"') {
+                    quote = Some(ch);
+                } else if quote.is_none() && ch.is_whitespace() {
+                    if !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                } else {
+                    word.push(ch);
+                }
+            }
+            if !word.is_empty() {
+                words.push(word);
+            }
+            words.into_iter().rev().find(|part| part.starts_with('/'))?
+        } else {
+            raw.to_owned()
+        };
+        let target = PathBuf::from(target);
+        if target.is_dir() {
+            return fs::canonicalize(target).ok();
+        }
+    }
+    None
+}
+
+pub fn folder_target(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return fs::canonicalize(path).ok();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desktop_target(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub fn canonical_folder_id(path: &Path) -> String {
+    let resolved = folder_target(path).unwrap_or_else(|| path.to_path_buf());
+    let value = resolved.to_string_lossy();
+    let value = value.trim_end_matches(['/', '\\']);
+    let value = if value.is_empty() || (cfg!(windows) && value.ends_with(':')) {
+        resolved.to_string_lossy().into_owned()
+    } else {
+        value.to_owned()
+    };
+    if cfg!(windows) {
+        format!("folder:{}", value.to_lowercase())
+    } else {
+        format!("folder:{value}")
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,13 +151,7 @@ pub fn app_key(class: &str) -> String {
 }
 
 pub fn folder_key(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    let path = if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.into_owned()
-    };
-    format!("folder:{path}")
+    canonical_folder_id(path)
 }
 
 pub fn unix_time() -> i64 {
@@ -118,5 +237,46 @@ mod tests {
         assert_eq!(usage.entries.len(), 64);
         assert!(usage.entries.contains_key("app:item-79"));
         assert!(!usage.entries.contains_key("app:item-0"));
+    }
+
+    #[test]
+    fn recency_weight_decays_to_the_floor() {
+        assert!((recency_weight(None, 100) - 0.1).abs() < 1e-6);
+        assert!((recency_weight(Some(100), 100) - 1.0).abs() < 1e-6);
+        assert!((recency_weight(Some(100), 1900) - 0.55).abs() < 1e-6);
+        assert!(recency_weight(Some(100), 100_000) < 0.12);
+        let mut visits = HashMap::new();
+        for index in 0..80 {
+            record_visit(&mut visits, format!("folder:{index}"), index);
+        }
+        assert_eq!(visits.len(), 64);
+        assert!(!visits.contains_key("folder:0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_folder_id_unifies_symlink_and_desktop_link() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "khoai-fish-alias-{}-{}",
+            std::process::id(),
+            unix_time()
+        ));
+        let folder = root.join("My Folder");
+        fs::create_dir_all(&folder).unwrap();
+        let alias = root.join("Alias");
+        symlink(&folder, &alias).unwrap();
+        let shortcut = root.join("Folder.desktop");
+        fs::write(
+            &shortcut,
+            format!(
+                "[Desktop Entry]\nType=Link\nURL=file://{}\n",
+                folder.display().to_string().replace(' ', "%20")
+            ),
+        )
+        .unwrap();
+        assert_eq!(canonical_folder_id(&folder), canonical_folder_id(&alias));
+        assert_eq!(canonical_folder_id(&folder), canonical_folder_id(&shortcut));
+        fs::remove_dir_all(root).unwrap();
     }
 }

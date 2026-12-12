@@ -3,10 +3,12 @@ use crate::core::{
     config::{AllowedAppClass, WindowMode},
     sprite::{head_glyph, mirrored_glyph, visual_heading, wave_anchor_offset},
     types::{Fish, Species},
+    usage,
     world::ScreenWindow,
 };
+use crate::platform::AppWindowInfo;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::{c_void, OsStr, OsString},
     fs, io,
     mem::{size_of, zeroed},
@@ -55,6 +57,7 @@ pub struct DesktopIcons {
     pub positions: HashMap<PathBuf, (i32, i32)>,
     pub labels: HashMap<String, PathBuf>,
     pub virtual_paths: Vec<PathBuf>,
+    pub identities: HashMap<PathBuf, String>,
 }
 
 fn shell_container(desktop: &Path, label: &str, index: usize) -> PathBuf {
@@ -262,6 +265,35 @@ fn classified_icon_path(
         }
     }
     None
+}
+
+fn icon_identity(desktop: &Path, label: &str, path: &Path, com: Option<&ComSession>) -> String {
+    if is_shell_folder(label) {
+        let kind = if std::env::var_os("USERNAME")
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(label))
+        {
+            "user_profile".to_owned()
+        } else {
+            label.to_lowercase().replace(' ', "_")
+        };
+        return format!("shell:{kind}");
+    }
+    let public = public_desktop();
+    for root in [Some(desktop), public.as_deref()].into_iter().flatten() {
+        let direct = root.join(label);
+        if direct.is_dir() {
+            return usage::canonical_folder_id(&direct);
+        }
+        let shortcut = if label.to_lowercase().ends_with(".lnk") {
+            direct
+        } else {
+            root.join(format!("{label}.lnk"))
+        };
+        if let Some(target) = com.and_then(|session| shortcut_directory(&shortcut, session)) {
+            return usage::canonical_folder_id(&target);
+        }
+    }
+    usage::canonical_folder_id(path)
 }
 
 fn last_error() -> Box<dyn std::error::Error> {
@@ -924,6 +956,76 @@ fn window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&title[..length.max(0) as usize])
 }
 
+pub fn visible_applications() -> Vec<AppWindowInfo> {
+    let mut found = BTreeMap::<String, AppWindowInfo>::new();
+    for hwnd in top_level_windows() {
+        if unsafe { IsWindowVisible(hwnd) } == 0
+            || is_cloaked(hwnd)
+            || unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } & WS_EX_TOOLWINDOW as i32 != 0
+            || !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
+        {
+            continue;
+        }
+        let class = window_class(hwnd);
+        if class.is_empty()
+            || [
+                "MSCTFIME UI",
+                "DDEMLEvent",
+                "CicLoaderWndClass",
+                "Base_PowerMessageWindow",
+                "ForegroundStaging",
+                "IME",
+                "Message",
+                "Progman",
+                "WorkerW",
+                OVERLAY_CLASS,
+            ]
+            .iter()
+            .any(|excluded| class.eq_ignore_ascii_case(excluded))
+        {
+            continue;
+        }
+        let title = window_title(hwnd);
+        if title.trim().is_empty() || title.to_lowercase().contains("khoai-fish") {
+            continue;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let stem = if pid == 0 {
+            None
+        } else {
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if process.is_null() {
+                None
+            } else {
+                let mut path = [0u16; 1024];
+                let mut length = path.len() as u32;
+                let success = unsafe {
+                    QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length)
+                } != 0;
+                unsafe { CloseHandle(process) };
+                success
+                    .then(|| PathBuf::from(OsString::from_wide(&path[..length as usize])))
+                    .and_then(|path| {
+                        path.file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                    })
+            }
+        };
+        if stem
+            .as_deref()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("khoai-fish"))
+        {
+            continue;
+        }
+        let label = format!("{} - {}", stem.as_deref().unwrap_or(&class), title.trim());
+        found
+            .entry(class.to_lowercase())
+            .or_insert(AppWindowInfo { class, label });
+    }
+    found.into_values().collect()
+}
+
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     unsafe {
@@ -973,7 +1075,10 @@ fn match_folder(
     if title.eq_ignore_ascii_case("desktop") {
         return Some(desktop.to_path_buf());
     }
-    let title = title.to_lowercase();
+    let title = title
+        .split_once(" - ")
+        .map_or(title, |(folder, _)| folder)
+        .to_lowercase();
     if let Some(path) = shell_labels.get(&title) {
         return Some(path.clone());
     }
@@ -990,7 +1095,7 @@ fn match_folder(
         return Some(matching[0].clone());
     }
     let profile = std::env::var_os("USERNAME").map(|name| name.to_string_lossy().to_lowercase());
-    (title == "this pc" || title == "computer" || profile.as_deref() == Some(title.as_str()))
+    (is_shell_folder(&title) || profile.as_deref() == Some(title.as_str()))
         .then(|| shell_container(desktop, &title, 0))
 }
 
@@ -1167,9 +1272,23 @@ fn desktop_list_view() -> Option<HWND> {
     None
 }
 
-pub fn desktop_icons(desktop: &Path, _paths: &[PathBuf]) -> DesktopIcons {
+pub fn desktop_icons(desktop: &Path, paths: &[PathBuf]) -> DesktopIcons {
     let mut icons = DesktopIcons::default();
     let com = ComSession::new();
+    if let Some(session) = com.as_ref() {
+        for path in paths.iter().filter(|path| {
+            path.parent() == Some(desktop)
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        }) {
+            if let Some(target) = shortcut_directory(path, session) {
+                icons
+                    .identities
+                    .insert(path.clone(), usage::canonical_folder_id(&target));
+            }
+        }
+    }
     let Some(list) = desktop_list_view() else {
         return icons;
     };
@@ -1336,10 +1455,20 @@ pub fn desktop_icons(desktop: &Path, _paths: &[PathBuf]) -> DesktopIcons {
                 else {
                     continue;
                 };
+                let id = icon_identity(desktop, &label, &path, com.as_ref());
                 if virtual_path {
                     icons.virtual_paths.push(path.clone());
                 }
                 icons.labels.insert(label.to_lowercase(), path.clone());
+                if let Some(folder) = id.strip_prefix("folder:") {
+                    if let Some(name) = Path::new(folder).file_name() {
+                        icons
+                            .labels
+                            .entry(name.to_string_lossy().to_lowercase())
+                            .or_insert(path.clone());
+                    }
+                }
+                icons.identities.insert(path.clone(), id);
                 icons
                     .positions
                     .insert(path, (rect.x + rect.w / 2, rect.y + rect.h / 2));

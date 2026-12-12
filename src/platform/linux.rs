@@ -4,16 +4,18 @@ use crate::core::sprite::{head_glyph, mirrored_glyph, visual_heading, wave_ancho
 #[cfg(test)]
 use crate::core::sprite::{rotated_offset, MAX_VISUAL_SLOPE};
 use crate::core::types::{Fish, Species};
+use crate::core::usage;
 use crate::core::world::{
     intersection, ScreenWindow, MAX_CONTAINER_DEPTH, RECENT_COLLECTION, STARRED_COLLECTION,
 };
+use crate::platform::AppWindowInfo;
 use notify::{
     event::{AccessKind, AccessMode},
     EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     process::Command,
     sync::mpsc::{self, Receiver},
@@ -453,6 +455,79 @@ fn is_file_manager(class: &[u8]) -> bool {
             "caja",
         ],
     )
+}
+
+pub fn visible_applications() -> Result<Vec<AppWindowInfo>> {
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let atom = |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+    let stacking = atom(b"_NET_CLIENT_LIST_STACKING")?;
+    let state_atom = atom(b"_NET_WM_STATE")?;
+    let hidden = atom(b"_NET_WM_STATE_HIDDEN")?;
+    let type_atom = atom(b"_NET_WM_WINDOW_TYPE")?;
+    let desktop = atom(b"_NET_WM_WINDOW_TYPE_DESKTOP")?;
+    let dock = atom(b"_NET_WM_WINDOW_TYPE_DOCK")?;
+    let name_atom = atom(b"_NET_WM_NAME")?;
+    let clients = conn
+        .get_property(false, root, stacking, AtomEnum::WINDOW, 0, u32::MAX)?
+        .reply()?;
+    let mut found = BTreeMap::<String, AppWindowInfo>::new();
+    for id in clients.value32().into_iter().flatten() {
+        let Some(attrs) = conn
+            .get_window_attributes(id)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            continue;
+        };
+        if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT {
+            continue;
+        }
+        let property32 = |property| -> Vec<u32> {
+            conn.get_property(false, id, property, AtomEnum::ATOM, 0, 64)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .and_then(|reply| reply.value32().map(Iterator::collect))
+                .unwrap_or_default()
+        };
+        if property32(state_atom).contains(&hidden)
+            || property32(type_atom)
+                .iter()
+                .any(|kind| *kind == desktop || *kind == dock)
+        {
+            continue;
+        }
+        let class = conn
+            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                reply
+                    .value
+                    .split(|byte| *byte == 0)
+                    .filter(|part| !part.is_empty())
+                    .last()
+                    .map(|part| String::from_utf8_lossy(part).into_owned())
+            });
+        let Some(class) = class else { continue };
+        let title = conn
+            .get_property(false, id, name_atom, AtomEnum::ANY, 0, 1024)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
+            .unwrap_or_default();
+        if title.trim().is_empty()
+            || class.to_lowercase().contains("khoai-fish")
+            || title.to_lowercase().contains("khoai-fish")
+        {
+            continue;
+        }
+        let label = format!("{class} - {}", title.trim());
+        found
+            .entry(class.to_lowercase())
+            .or_insert(AppWindowInfo { class, label });
+    }
+    Ok(found.into_values().collect())
 }
 
 fn home_from_title(title: &str, home: &Path) -> bool {
@@ -2293,6 +2368,17 @@ impl WindowTracker for LinuxOverlay {
     fn windows(&mut self, desktop: &Path, paths: &[PathBuf]) -> Result<Vec<WindowPool>> {
         if self.known_paths != paths {
             self.directories = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+            self.directories.extend(
+                paths
+                    .iter()
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "desktop")
+                    })
+                    .filter_map(|path| usage::folder_target(path)),
+            );
+            self.directories.sort();
+            self.directories.dedup();
             self.files = paths.iter().filter(|p| p.is_file()).cloned().collect();
             self.known_paths = paths.to_vec();
         }

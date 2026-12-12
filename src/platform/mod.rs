@@ -4,6 +4,11 @@ use crate::core::{
 };
 use std::path::PathBuf;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppWindowInfo {
+    pub class: String,
+    pub label: String,
+}
 #[derive(Default)]
 pub struct Input {
     pub cursor: (f32, f32),

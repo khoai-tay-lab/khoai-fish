@@ -19,23 +19,6 @@ fn now_epoch() -> i64 {
         .map_or(0, |time| time.as_secs() as i64)
 }
 
-fn keyword_multiplier(target: &str, priority: &[String], ignored: &[String]) -> f32 {
-    let target = target.to_lowercase();
-    if ignored
-        .iter()
-        .any(|keyword| !keyword.is_empty() && target.contains(keyword))
-    {
-        0.2
-    } else if priority
-        .iter()
-        .any(|keyword| !keyword.is_empty() && target.contains(keyword))
-    {
-        3.0
-    } else {
-        1.0
-    }
-}
-
 pub const MAX_CONTAINER_DEPTH: u32 = 4;
 const OFFSCREEN_TIMEOUT: f32 = 10.;
 const SCRIPT_INTERVAL: f32 = 15.;
@@ -84,6 +67,8 @@ struct PopulationState {
     fish: Vec<FishResidence>,
     #[serde(default)]
     usage_scores: UsageScores,
+    #[serde(default)]
+    last_visited_unix_secs: HashMap<String, u64>,
 }
 pub const STARRED_COLLECTION: &str = "starred:///";
 pub const RECENT_COLLECTION: &str = "recent:///";
@@ -603,10 +588,12 @@ pub struct World {
     portal_targets: HashMap<usize, PathBuf>,
     last_weight_refresh: i64,
     usage_scores: UsageScores,
+    last_visited_unix_secs: HashMap<String, u64>,
+    folder_identities: HashMap<PathBuf, String>,
+    explicit_folder_identities: HashMap<PathBuf, String>,
+    folder_representatives: HashMap<String, PathBuf>,
     usage_dirty: bool,
     prioritize_frequent_targets: bool,
-    priority_keywords: Vec<String>,
-    ignored_keywords: Vec<String>,
     virtual_home: Option<PathBuf>,
     home_directory: Option<PathBuf>,
     stacking: Option<Vec<ScreenWindow>>,
@@ -775,10 +762,12 @@ impl World {
             portal_targets: HashMap::new(),
             last_weight_refresh: 0,
             usage_scores: UsageScores::default(),
+            last_visited_unix_secs: HashMap::new(),
+            folder_identities: HashMap::new(),
+            explicit_folder_identities: HashMap::new(),
+            folder_representatives: HashMap::new(),
             usage_dirty: false,
             prioritize_frequent_targets: true,
-            priority_keywords: Vec::new(),
-            ignored_keywords: Vec::new(),
             virtual_home: None,
             home_directory,
             stacking: None,
@@ -799,6 +788,7 @@ impl World {
             return Ok(false);
         };
         self.usage_scores = state.usage_scores.clone();
+        self.last_visited_unix_secs = state.last_visited_unix_secs.clone();
         self.usage_scores.prune(now_epoch());
         self.usage_dirty = false;
         self.refresh_migration_weights();
@@ -945,6 +935,7 @@ impl World {
                 })
                 .collect(),
             usage_scores: self.usage_scores.clone(),
+            last_visited_unix_secs: self.last_visited_unix_secs.clone(),
         };
         let bytes = serde_json::to_vec(&state)?;
         if let Some(parent) = path.parent() {
@@ -996,24 +987,19 @@ impl World {
     pub fn set_usage_rules(
         &mut self,
         prioritize_frequent_targets: bool,
-        priority_keywords: &[String],
-        ignored_keywords: &[String],
+        _priority_keywords: &[String],
+        _ignored_keywords: &[String],
     ) {
-        let normalize = |keywords: &[String]| -> Vec<String> {
-            keywords
-                .iter()
-                .map(|keyword| keyword.trim().to_lowercase())
-                .filter(|keyword| !keyword.is_empty())
-                .collect()
-        };
         self.prioritize_frequent_targets = prioritize_frequent_targets;
-        self.priority_keywords = normalize(priority_keywords);
-        self.ignored_keywords = normalize(ignored_keywords);
         self.refresh_migration_weights();
     }
 
     pub fn inherit_usage(&mut self, old: &Self) {
         self.usage_scores = old.usage_scores.clone();
+        self.last_visited_unix_secs = old.last_visited_unix_secs.clone();
+        self.folder_identities = old.folder_identities.clone();
+        self.explicit_folder_identities = old.explicit_folder_identities.clone();
+        self.folder_representatives = old.folder_representatives.clone();
         self.usage_dirty = true;
         self.refresh_migration_weights();
     }
@@ -1026,6 +1012,13 @@ impl World {
     }
 
     pub fn record_app_usage(&mut self, class: &str, now: i64) {
+        if usage::record_visit(
+            &mut self.last_visited_unix_secs,
+            usage::app_key(class),
+            now.max(0) as u64,
+        ) {
+            self.usage_dirty = true;
+        }
         if self.usage_scores.record(usage::app_key(class), now, 1.0) {
             self.usage_dirty = true;
             if now.saturating_sub(self.last_weight_refresh) >= 5 {
@@ -1035,6 +1028,10 @@ impl World {
     }
 
     pub fn record_folder_usage(&mut self, path: &Path, now: i64) {
+        let id = self.folder_id(path);
+        if usage::record_visit(&mut self.last_visited_unix_secs, id, now.max(0) as u64) {
+            self.usage_dirty = true;
+        }
         if self.usage_scores.record(usage::folder_key(path), now, 1.0) {
             self.usage_dirty = true;
             if now.saturating_sub(self.last_weight_refresh) >= 5 {
@@ -1047,24 +1044,101 @@ impl World {
         self.refresh_migration_weights();
     }
 
+    fn folder_id(&self, path: &Path) -> String {
+        self.folder_identities
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| usage::canonical_folder_id(path))
+    }
+
+    pub fn set_folder_identities(&mut self, identities: HashMap<PathBuf, String>) {
+        self.explicit_folder_identities = identities;
+        self.rebuild_folder_identities();
+        self.refresh_migration_weights();
+        self.rebuild_portals();
+    }
+
+    fn representative_for(&self, path: &Path) -> PathBuf {
+        let id = self.folder_id(path);
+        self.folder_representatives
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
+    fn rebuild_folder_identities(&mut self) {
+        self.folder_identities = self
+            .containers
+            .iter()
+            .map(|path| {
+                let id = self
+                    .explicit_folder_identities
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| usage::canonical_folder_id(path));
+                (path.clone(), id)
+            })
+            .collect();
+        self.folder_representatives.clear();
+        for path in &self.containers {
+            let id = &self.folder_identities[path];
+            let replace = self
+                .folder_representatives
+                .get(id)
+                .is_none_or(|existing| !existing.is_dir() && path.is_dir());
+            if replace {
+                self.folder_representatives.insert(id.clone(), path.clone());
+            }
+        }
+        self.normalize_fish_aliases();
+    }
+
+    fn normalize_fish_aliases(&mut self) {
+        let root = self.pools[0].target_path.clone();
+        let home = self.home_directory.as_deref();
+        for fish in &mut self.fish {
+            if fish.depth == 0 {
+                continue;
+            }
+            let id = self
+                .folder_identities
+                .get(&fish.current_container)
+                .cloned()
+                .unwrap_or_else(|| usage::canonical_folder_id(&fish.current_container));
+            if let Some(path) = self.folder_representatives.get(&id) {
+                if fish.current_container != *path {
+                    fish.current_container = path.clone();
+                    fish.depth = container_depth(path, &root, home);
+                    if let Some(pool) = self
+                        .pools
+                        .iter()
+                        .rev()
+                        .find(|pool| pool.target_path == *path && !pool.is_minimized)
+                    {
+                        fish.owner_window_id = pool.window_id;
+                        fish.dormant = false;
+                        physics::place_inside(fish, pool.bounds);
+                    } else {
+                        fish.owner_window_id = u64::MAX;
+                        fish.dormant = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn refresh_migration_weights(&mut self) {
-        let now = now_epoch();
-        self.last_weight_refresh = now;
+        let now = now_epoch().max(0) as u64;
+        self.last_weight_refresh = now as i64;
         self.migration_weights.clear();
         for path in &self.containers {
-            let base = self.preferred_weights.get(path).copied().unwrap_or(1.0);
-            let usage = if self.prioritize_frequent_targets {
-                self.usage_scores.multiplier(&usage::folder_key(path), now)
+            let id = self.folder_id(path);
+            let weight = if self.prioritize_frequent_targets {
+                usage::recency_weight(self.last_visited_unix_secs.get(&id).copied(), now)
             } else {
                 1.0
             };
-            let manual = keyword_multiplier(
-                &path.to_string_lossy(),
-                &self.priority_keywords,
-                &self.ignored_keywords,
-            );
-            self.migration_weights
-                .insert(path.clone(), physics::migration_weight(base, usage, manual));
+            self.migration_weights.insert(path.clone(), weight);
         }
         self.window_weights.clear();
         let root = &self.pools[0].target_path;
@@ -1074,21 +1148,16 @@ impl World {
                 .get(&pool.window_id)
                 .map(String::as_str)
                 .unwrap_or("");
-            let base = if pool.target_path == *root {
-                1.0
+            let id = if pool.target_path == *root {
+                usage::app_key(class)
             } else {
-                self.migration_weights
-                    .get(&pool.target_path)
-                    .copied()
-                    .unwrap_or(1.0)
+                self.folder_id(&pool.target_path)
             };
-            let usage = if self.prioritize_frequent_targets {
-                self.usage_scores.multiplier(&usage::app_key(class), now)
+            let weight = if self.prioritize_frequent_targets {
+                usage::recency_weight(self.last_visited_unix_secs.get(&id).copied(), now)
             } else {
                 1.0
             };
-            let manual = keyword_multiplier(class, &self.priority_keywords, &self.ignored_keywords);
-            let weight = physics::migration_weight(base, usage, manual);
             self.window_weights.insert(pool.window_id, weight);
         }
     }
@@ -1153,6 +1222,7 @@ impl World {
             }
         }
         self.containers = paths;
+        self.rebuild_folder_identities();
         self.refresh_migration_weights();
         let tracked: HashSet<_> = self
             .containers
@@ -1214,16 +1284,24 @@ impl World {
                     children.insert(0, home.clone());
                 }
             }
-            let portals = if pool.window_id == 0 {
+            let mut portals = if pool.window_id == 0 {
                 desktop_portals(pool.bounds, &children, &self.desktop_icon_positions)
             } else {
                 portal_grid(pool.bounds, &children)
             };
+            for portal in &mut portals {
+                portal.target = self.representative_for(&portal.target);
+            }
             self.portals.insert(pool.window_id, portals);
         }
     }
 
     pub fn sync_pools(&mut self, mut pools: Vec<WindowPool>, bounds: Rect) {
+        for pool in &mut pools {
+            if pool.target_path != self.pools[0].target_path {
+                pool.target_path = self.representative_for(&pool.target_path);
+            }
+        }
         if self.pools[0].bounds == bounds && self.pools[1..] == pools {
             return;
         }
@@ -1313,6 +1391,7 @@ impl World {
         self.refresh_migration_weights();
         self.rebuild_visibility();
         self.rebuild_portals();
+        self.normalize_fish_aliases();
         self.mark_hidden_fish_dormant();
     }
     pub fn sync_visibility(&mut self, windows: &[ScreenWindow]) {
@@ -1836,11 +1915,13 @@ impl World {
         if due.is_empty() {
             return;
         }
-        let populations: HashMap<_, _> =
+        let populations =
             self.fish
                 .iter()
-                .fold(HashMap::<PathBuf, usize>::new(), |mut counts, fish| {
-                    *counts.entry(fish.current_container.clone()).or_default() += 1;
+                .fold(HashMap::<String, usize>::new(), |mut counts, fish| {
+                    *counts
+                        .entry(self.folder_id(&fish.current_container))
+                        .or_default() += 1;
                     counts
                 });
         let closed_portals = if due.iter().any(|&index| self.fish[index].depth == 0) {
@@ -1871,7 +1952,10 @@ impl World {
                     })
                     .flatten()
             } else {
-                let count = populations.get(&path).copied().unwrap_or(0);
+                let count = populations
+                    .get(&self.folder_id(&path))
+                    .copied()
+                    .unwrap_or(0);
                 let crowding = circadian::crowding_factor(count, fish.depth);
                 let has_children =
                     fish.depth < MAX_CONTAINER_DEPTH && has_visible_child(&path, &self.containers);
@@ -1980,9 +2064,18 @@ impl World {
         let home = self.home_directory.as_deref();
         let home_portal = self.virtual_home.is_some();
         let peers = self.fish.clone();
-        let mut populations = HashMap::<&Path, usize>::new();
+        let identities = &self.folder_identities;
+        let identity = |path: &Path| {
+            identities
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| usage::canonical_folder_id(path))
+        };
+        let mut populations = HashMap::<String, usize>::new();
         for peer in &peers {
-            *populations.entry(&peer.current_container).or_default() += 1;
+            *populations
+                .entry(identity(&peer.current_container))
+                .or_default() += 1;
         }
         for f in &mut self.fish {
             if (f.depth == 0 && self.desktop_unseen_duration >= OFFSCREEN_TIMEOUT)
@@ -2002,7 +2095,7 @@ impl World {
             let profile = physics::behavior_profile(s.behavior);
             let active = circadian::is_species_active(s, hour);
             let count = populations
-                .get(f.current_container.as_path())
+                .get(&identity(&f.current_container))
                 .copied()
                 .unwrap_or(0);
             let crowding = circadian::crowding_factor(count, f.depth);
@@ -2326,6 +2419,7 @@ impl World {
                     || (p.x - f.screen_x).hypot(p.y - f.screen_y) > 14.
             });
         }
+        self.normalize_fish_aliases();
         self.mark_hidden_fish_dormant();
         for p in &mut self.food {
             physics::update_food(p, dt);
@@ -2426,9 +2520,11 @@ mod tests {
         );
         assert!(saved["fish"][0]["screen_x"].is_number());
         assert!(saved["usage_scores"]["entries"]["app:code"]["score"].is_number());
+        assert!(saved["last_visited_unix_secs"]["app:code"].is_u64());
         let mut restored = make_world();
         assert!(restored.restore_state(&state_path).unwrap());
         assert!(restored.usage_scores.score("app:code", usage::unix_time()) > 0.0);
+        assert!(restored.last_visited_unix_secs.contains_key("app:code"));
         assert_eq!(restored.fish[0].current_container, folder);
         assert_eq!(restored.fish[0].depth, 1);
         assert!(restored.fish[0].dormant);
@@ -2631,15 +2727,15 @@ mod tests {
     }
 
     #[test]
-    fn usage_and_keywords_weight_folders_and_app_windows() {
+    fn recent_visits_weight_folders_and_app_windows() {
         let mut world = world();
         let code = PathBuf::from("/Desktop/code");
         let ordinary = PathBuf::from("/Desktop/ordinary");
         let ignored = PathBuf::from("/Desktop/cache");
         world.set_containers(vec![code.clone(), ordinary.clone(), ignored.clone()]);
-        world.set_usage_rules(true, &["code".into()], &["cache".into()]);
+        world.set_usage_rules(true, &[], &[]);
         let ordinary_before = world.migration_weights[&ordinary];
-        world.record_folder_usage(&ordinary, usage::unix_time());
+        world.record_folder_usage(&ordinary, usage::unix_time() - 600);
         world.refresh_usage_weights();
         assert!(world.migration_weights[&ordinary] > ordinary_before);
         world.record_folder_usage(&code, usage::unix_time());
@@ -2662,12 +2758,54 @@ mod tests {
         );
         world.set_window_classes(HashMap::from([(9, "code".into())]));
         world.record_app_usage("code", usage::unix_time());
+        world.refresh_usage_weights();
         assert!(world.window_weights[&9] > world.migration_weights[&ordinary]);
         world.set_usage_rules(false, &[], &[]);
         assert_eq!(
             world.migration_weights[&code],
             world.migration_weights[&ordinary]
         );
+    }
+
+    #[test]
+    fn folder_aliases_share_a_habitat_and_focus_keeps_residents() {
+        let mut world = world();
+        let first = PathBuf::from("/Desktop/Folder");
+        let shortcut = PathBuf::from("/Desktop/Folder.desktop");
+        world.set_containers(vec![first.clone(), shortcut.clone()]);
+        world.set_folder_identities(HashMap::from([
+            (first.clone(), "folder:/home/user/Folder".into()),
+            (shortcut.clone(), "folder:/home/user/Folder".into()),
+        ]));
+        assert_eq!(world.folder_id(&first), world.folder_id(&shortcut));
+        assert!(world.portals[&0]
+            .iter()
+            .all(|portal| portal.target == first));
+        world.fish[0].current_container = shortcut;
+        world.fish[0].depth = 1;
+        world.normalize_fish_aliases();
+        assert_eq!(world.fish[0].current_container, first);
+        let bounds = Rect {
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 300,
+        };
+        world.sync_pools(
+            vec![WindowPool {
+                window_id: 9,
+                target_path: PathBuf::from("/home/user/Folder"),
+                bounds,
+                is_minimized: false,
+            }],
+            world.pools[0].bounds,
+        );
+        assert_eq!(world.pools[1].target_path, first);
+        world.fish[0].owner_window_id = 9;
+        world.fish[0].dormant = false;
+        world.set_active_interaction(Some(0), (500.0, 500.0));
+        assert_eq!(world.fish[0].current_container, first);
+        assert_eq!(world.fish[0].owner_window_id, 9);
     }
 
     #[test]

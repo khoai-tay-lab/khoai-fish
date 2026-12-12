@@ -242,7 +242,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         for e in watcher.events()? {
             match e {
                 FileEvent::Open(p) => {
-                    world.opened(&p);
+                    if p.is_file() {
+                        world.opened(&p);
+                    }
                     if let Some(parent) = p.parent() {
                         world.record_folder_usage(parent, usage::unix_time());
                     }
@@ -306,7 +308,6 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
             if new_active != active {
                 if let Some(p) = &new_active {
                     if p.is_file() {
-                        world.opened(p);
                         if let Some(parent) = p.parent() {
                             world.record_folder_usage(parent, usage::unix_time());
                         }
@@ -468,6 +469,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         overlay.set_shell_labels(initial_icons.labels);
     }
     world.set_containers(initial_paths);
+    world.set_folder_identities(initial_icons.identities);
     if initial_icons.available {
         world.set_desktop_icon_positions(initial_icons.positions);
     }
@@ -571,7 +573,9 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
         for event in watcher.events()? {
             match event {
                 FileEvent::Open(path) => {
-                    world.opened(&path);
+                    if path.is_file() {
+                        world.opened(&path);
+                    }
                     if let Some(parent) = path.parent() {
                         world.record_folder_usage(parent, usage::unix_time());
                     }
@@ -609,6 +613,7 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
                 paths.extend(shell_paths.iter().cloned());
                 paths.extend(active_shell_paths.iter().cloned());
                 world.set_containers(paths);
+                world.set_folder_identities(icons.identities);
                 overlay.set_shell_labels(icons.labels);
                 world.set_desktop_icon_positions(icons.positions);
             }
