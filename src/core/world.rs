@@ -501,6 +501,9 @@ pub struct World {
     pub pools: Vec<WindowPool>,
     pub species: Vec<Species>,
     pub config: Config,
+    pub enable_feeding: bool,
+    pub enable_bubbles: bool,
+    pub enable_resize_ejection: bool,
     pub containers: Vec<PathBuf>,
     pub portals: HashMap<u64, Vec<Portal>>,
     desktop_icon_positions: HashMap<PathBuf, (i32, i32)>,
@@ -521,7 +524,22 @@ impl World {
         desktop: PathBuf,
         bounds: Rect,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_counts(config, species, &[], desktop, bounds)
+    }
+
+    pub fn new_with_counts(
+        config: Config,
+        species: Vec<Species>,
+        counts: &[usize],
+        desktop: PathBuf,
+        bounds: Rect,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         config.validate()?;
+        if !counts.is_empty()
+            && (counts.len() != species.len() || counts.iter().sum::<usize>() != config.total_fish)
+        {
+            return Err("Species counts do not match total fish".into());
+        }
         if species.is_empty() {
             return Err("No species defined".into());
         }
@@ -566,8 +584,21 @@ impl World {
         let mut predators = 0;
         let fish = (0..config.total_fish)
             .map(|id| {
-                let mut s = &species[id % species.len()];
-                if s.behavior == BehaviorArchetype::PatrolPredator {
+                let mut s = if counts.is_empty() {
+                    &species[id % species.len()]
+                } else {
+                    let mut slot = id;
+                    let mut selected = &species[0];
+                    for (index, count) in counts.iter().enumerate() {
+                        if slot < *count {
+                            selected = &species[index];
+                            break;
+                        }
+                        slot -= count;
+                    }
+                    selected
+                };
+                if counts.is_empty() && s.behavior == BehaviorArchetype::PatrolPredator {
                     if predators == 2 {
                         s = species
                             .iter()
@@ -631,6 +662,9 @@ impl World {
             }],
             species,
             config,
+            enable_feeding: true,
+            enable_bubbles: true,
+            enable_resize_ejection: true,
             containers: vec![],
             portals: HashMap::new(),
             desktop_icon_positions: HashMap::new(),
@@ -963,7 +997,7 @@ impl World {
                 if !f.dormant && f.owner_window_id == new.window_id && old.is_some() {
                     if let Some(old) = old {
                         let resized = old.bounds.w != new.bounds.w || old.bounds.h != new.bounds.h;
-                        if resized {
+                        if resized && self.enable_resize_ejection {
                             if old.bounds.contains(f.screen_x, f.screen_y)
                                 && !new.bounds.contains(f.screen_x, f.screen_y)
                             {
@@ -1271,7 +1305,7 @@ impl World {
     }
 
     pub fn feed(&mut self, x: f32, y: f32) {
-        if self.food.len() >= 256 {
+        if !self.enable_feeding || self.food.len() >= 256 {
             return;
         }
         if let Some(p) = self.pools.iter().rev().find(|p| {
@@ -1908,7 +1942,7 @@ impl World {
             f.bubble_timer += dt.max(0.);
             if f.bubble_timer >= 10. {
                 f.bubble_timer = 0.;
-                if self.bubbles.len() < 48 && rng.gen::<f32>() < 0.3 {
+                if self.enable_bubbles && self.bubbles.len() < 48 && rng.gen::<f32>() < 0.3 {
                     self.bubbles.push(Bubble {
                         screen_x: f.screen_x,
                         screen_y: f.screen_y - 8.,

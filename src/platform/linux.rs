@@ -1,4 +1,8 @@
 use super::*;
+use crate::core::config::{AllowedAppClass, WindowMode};
+use crate::core::sprite::{head_glyph, mirrored_glyph, visual_heading, wave_anchor_offset};
+#[cfg(test)]
+use crate::core::sprite::{rotated_offset, MAX_VISUAL_SLOPE};
 use crate::core::types::{Fish, Species};
 use crate::core::world::{
     intersection, ScreenWindow, MAX_CONTAINER_DEPTH, RECENT_COLLECTION, STARRED_COLLECTION,
@@ -223,77 +227,6 @@ fn merge_dirty(rects: &mut Vec<Rect>) {
     }
 }
 
-fn rotated_offset(index: usize, len: usize, advance: f32, heading: (f32, f32)) -> (f32, f32) {
-    let re = (index as f32 - (len as f32 - 1.) * 0.5) * advance;
-    let im = 0.;
-    (
-        re * heading.0 - im * heading.1,
-        re * heading.1 + im * heading.0,
-    )
-}
-
-const MAX_VISUAL_SLOPE: f32 = 1.;
-const HEAD_PITCH_SLOPE: f32 = 0.3249197;
-
-fn visual_heading(vx: f32, vy: f32, facing_left: bool) -> (f32, f32) {
-    let slope = if vx.abs() < 0.001 && vy.abs() < 0.001 {
-        0.
-    } else {
-        (vy / vx.abs().max(0.001)).clamp(-MAX_VISUAL_SLOPE, MAX_VISUAL_SLOPE)
-    };
-    let magnitude = (1. + slope * slope).sqrt();
-    (
-        (if facing_left { -1. } else { 1. }) / magnitude,
-        slope / magnitude,
-    )
-}
-
-fn head_glyph(heading: (f32, f32), facing_left: bool) -> char {
-    let pitch = heading.1 / heading.0.abs();
-    match (
-        facing_left,
-        pitch < -HEAD_PITCH_SLOPE,
-        pitch > HEAD_PITCH_SLOPE,
-    ) {
-        (false, true, _) => '◥',
-        (false, _, true) => '◢',
-        (false, _, _) => '❯',
-        (true, true, _) => '◤',
-        (true, _, true) => '◣',
-        (true, _, _) => '❮',
-    }
-}
-
-fn mirrored_glyph(glyph: char, left: bool) -> char {
-    if !left {
-        return glyph;
-    }
-    match glyph {
-        '❯' => '❮',
-        '❮' => '❯',
-        '◢' => '◣',
-        '◣' => '◢',
-        '>' => '<',
-        '<' => '>',
-        '(' => ')',
-        ')' => '(',
-        '[' => ']',
-        ']' => '[',
-        '/' => '\\',
-        '\\' => '/',
-        glyph if (0x2800..=0x28ff).contains(&(glyph as u32)) => {
-            let bits = glyph as u32 - 0x2800;
-            let mut mirrored = 0;
-            for (a, b) in [(0, 3), (1, 4), (2, 5), (6, 7)] {
-                mirrored |= ((bits >> a) & 1) << b;
-                mirrored |= ((bits >> b) & 1) << a;
-            }
-            char::from_u32(0x2800 + mirrored).unwrap_or(glyph)
-        }
-        _ => glyph,
-    }
-}
-
 fn scale_bucket(scale: f32) -> u8 {
     if scale < 0.875 {
         0
@@ -310,21 +243,6 @@ fn bucket_scale(bucket: u8) -> f32 {
 
 fn procedural_glyph_id(glyph: char, bucket: u8) -> u32 {
     0x110000 + (u32::from(bucket) << 21) + glyph as u32
-}
-
-fn wave_anchor_offset(
-    index: usize,
-    len: usize,
-    advance: f32,
-    row: f32,
-    phase: f32,
-    heading: (f32, f32),
-) -> (f32, f32) {
-    let (x, y) = rotated_offset(index, len, advance, heading);
-    let local_x = (index as f32 - (len as f32 - 1.) * 0.5) * advance;
-    let tail = 1. + 1.4 * (1. - index as f32 / len.max(1) as f32);
-    let wave = (phase * 8. - local_x * 0.17).sin() * tail;
-    (x - (row + wave) * heading.1, y + (row + wave) * heading.0)
 }
 
 fn procedural_ink(glyph: char, x: f32, y: f32) -> bool {
@@ -353,6 +271,8 @@ fn procedural_ink(glyph: char, x: f32, y: f32) -> bool {
         '◥' => x - y > -0.25 && x < 0.85 && y > -0.85,
         '◤' => -x - y > -0.25 && x > -0.85 && y > -0.85,
         '◈' => (x.abs() + y.abs() < 0.95) && (x.abs() + y.abs() > 0.35),
+        '▶' => x > -0.8 && x < 0.85 - y.abs() * 1.6,
+        '◀' => x < 0.8 && x > -0.85 + y.abs() * 1.6,
         '❯' | '>' => near(x, 0.6 - y.abs() * 1.15, 0.19),
         '❮' | '<' => near(x, -0.6 + y.abs() * 1.15, 0.19),
         '≈' => {
@@ -649,6 +569,7 @@ pub struct LinuxOverlay {
     directories: Vec<PathBuf>,
     files: Vec<PathBuf>,
     virtual_home: Option<PathBuf>,
+    allowed_app_classes: Vec<AllowedAppClass>,
     red_mask: u32,
     green_mask: u32,
     blue_mask: u32,
@@ -989,6 +910,7 @@ impl LinuxOverlay {
             directories: Vec::new(),
             files: Vec::new(),
             virtual_home: None,
+            allowed_app_classes: Vec::new(),
             red_mask,
             green_mask,
             blue_mask,
@@ -1118,7 +1040,7 @@ impl LinuxOverlay {
                 }
                 let head = head_index == Some(index);
                 let glyph = if head {
-                    head_glyph(heading, fish.facing_left)
+                    head_glyph(heading, fish.facing_left, glyph)
                 } else {
                     mirrored_glyph(glyph, fish.facing_left)
                 };
@@ -1137,10 +1059,26 @@ impl LinuxOverlay {
                 }
                 let role = roles.as_bytes().get(index).copied().unwrap_or(b'B');
                 let color = match role {
-                    b'T' => 0x98000000 | species.color,
-                    b'A' => 0xff000000 | species.accent_color.unwrap_or(species.color),
-                    b'E' => 0xff000000 | species.eye_color.unwrap_or(0xffffff),
-                    _ => 0xff000000 | species.color,
+                    b'T' => species
+                        .tail_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0x98000000 | species.color),
+                    b'A' => species
+                        .accent_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0xff000000 | species.accent_color.unwrap_or(species.color)),
+                    b'E' => species
+                        .head_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0xff000000 | species.eye_color.unwrap_or(0xffffff)),
+                    _ => species
+                        .body_rgba
+                        .map(u32::from_be_bytes)
+                        .map(|c| c.rotate_right(8))
+                        .unwrap_or(0xff000000 | species.color),
                 };
                 if let Some(item) = self.procedural_placement(
                     fish.screen_x + dx,
@@ -1932,6 +1870,11 @@ impl LinuxOverlay {
         self.debug_portals = None;
     }
 
+    pub fn set_allowed_app_classes(&mut self, classes: &[AllowedAppClass]) {
+        self.allowed_app_classes = classes.to_vec();
+        self.window_dirty = true;
+    }
+
     fn debug_window(
         &self,
         candidate: StackedClient,
@@ -2240,8 +2183,37 @@ impl LinuxOverlay {
         };
         // EWMH defines an unset window type as NORMAL, including Electron clients.
         let is_normal = types.is_empty() || types.contains(&self.window_atoms.normal);
-        if is_desktop || !is_normal || !is_file_manager(&class) {
+        if is_desktop || !is_normal {
             return Ok(Some((visible, None)));
+        }
+        if !is_file_manager(&class) {
+            let mode = self
+                .allowed_app_classes
+                .iter()
+                .find(|app| class_matches(&class, &[app.class.as_str()]))
+                .map(|app| app.mode);
+            let bounds = match mode {
+                Some(WindowMode::FullWindow) => Some(client),
+                Some(WindowMode::TitlebarOnly) => {
+                    let height = extents.get(2).copied().unwrap_or(32).clamp(1, 64);
+                    Some(Rect {
+                        x: outer.x,
+                        y: outer.y,
+                        w: outer.w,
+                        h: height,
+                    })
+                }
+                None => None,
+            };
+            let pool = bounds
+                .filter(|bounds| bounds.w > 0 && bounds.h > 0)
+                .map(|bounds| WindowPool {
+                    window_id: id.into(),
+                    target_path: desktop.to_path_buf(),
+                    bounds,
+                    is_minimized: false,
+                });
+            return Ok(Some((visible, pool)));
         }
         let nautilus = class_matches(&class, &["nautilus", "org.gnome.nautilus"]);
         let home = self
@@ -3024,7 +2996,7 @@ mod tests {
             (-100., 40., true, '◣'),
         ] {
             let heading = visual_heading(vx, vy, left);
-            assert_eq!(head_glyph(heading, left), expected);
+            assert_eq!(head_glyph(heading, left, '❯'), expected);
             assert!(make_glyph_raster(expected, 1)
                 .data
                 .iter()
@@ -3032,8 +3004,8 @@ mod tests {
         }
         let steep = visual_heading(1., -100., false);
         assert!((steep.1 / steep.0 + 1.).abs() < 1e-5);
-        assert_eq!(head_glyph(steep, false), '◥');
-        assert_eq!(head_glyph(visual_heading(0., 0., false), false), '❯');
+        assert_eq!(head_glyph(steep, false, '❯'), '◥');
+        assert_eq!(head_glyph(visual_heading(0., 0., false), false, '❯'), '❯');
     }
 
     // Protocol tests inspect controlled synthetic X11 windows, not desktop coverage.

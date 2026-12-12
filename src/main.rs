@@ -1,13 +1,15 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-mod core;
-mod platform;
+#[cfg(target_os = "linux")]
+use khoai_fish::core;
+use khoai_fish::platform;
 
 #[cfg(target_os = "linux")]
 fn run() -> platform::Result<()> {
     use crate::{
         core::{
             circadian,
-            types::{Config, Species},
+            config::{self, SpeciesConfig},
+            types::Species,
             world::World,
         },
         platform::{
@@ -18,7 +20,9 @@ fn run() -> platform::Result<()> {
             FileEvent, FileWatcher, OverlayRenderer, WindowTracker,
         },
     };
+    use notify::{RecursiveMode, Watcher};
     use std::{
+        sync::mpsc,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -30,8 +34,8 @@ fn run() -> platform::Result<()> {
         println!("khoai-fish [--config PATH] [--species PATH] [--debug-windows]\nRequires X11, SHAPE and an existing Desktop directory. Ctrl-C stops the aquarium.");
         return Ok(());
     }
-    let mut config_text = include_str!("../assets/config.json").to_string();
-    let mut species_text = include_str!("../assets/species.json").to_string();
+    let mut config_path = config::config_path()?;
+    let mut species_path = None;
     let mut debug_windows = false;
     let mut i = 0;
     while i < args.len() {
@@ -42,15 +46,24 @@ fn run() -> platform::Result<()> {
         }
         let path = args.get(i + 1).ok_or("Expected a path after option")?;
         match args[i].as_str() {
-            "--config" => config_text = std::fs::read_to_string(path)?,
-            "--species" => species_text = std::fs::read_to_string(path)?,
+            "--config" => config_path = path.into(),
+            "--species" => species_path = Some(path.clone()),
             _ => return Err("Unknown option; use --help".into()),
         }
         i += 2;
     }
-    let config: Config = serde_json::from_str(&config_text)?;
-    config.validate()?;
-    let species: Vec<Species> = serde_json::from_str(&species_text)?;
+    let mut app_config = config::load_or_create(&config_path)?;
+    if let Some(path) = species_path {
+        let species: Vec<Species> = serde_json::from_slice(&std::fs::read(path)?)?;
+        if species.is_empty() {
+            return Err("No species defined".into());
+        }
+        app_config.species = species.iter().map(SpeciesConfig::from).collect();
+        for (index, item) in app_config.species.iter_mut().enumerate() {
+            item.count = 75 / species.len() + usize::from(index < 75 % species.len());
+        }
+    }
+    let (config, species, counts) = app_config.runtime();
     let desktop = resolve_desktop_path(&config.desktop_path)?;
     let desktop = desktop
         .canonicalize()
@@ -63,7 +76,12 @@ fn run() -> platform::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
     let mut overlay = LinuxOverlay::new()?;
     overlay.set_debug_windows(debug_windows);
-    let mut world = World::new(config, species, desktop.clone(), overlay.bounds())?;
+    overlay.set_allowed_app_classes(&app_config.allowed_app_classes);
+    let mut world =
+        World::new_with_counts(config, species, &counts, desktop.clone(), overlay.bounds())?;
+    world.enable_feeding = app_config.enable_feeding;
+    world.enable_bubbles = app_config.enable_bubbles;
+    world.enable_resize_ejection = app_config.enable_resize_ejection;
     let home = if ding_home_enabled() {
         std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
@@ -87,6 +105,7 @@ fn run() -> platform::Result<()> {
             .canonicalize()
             .unwrap_or_else(|_| user_home.clone()),
     );
+    world.set_preferred_folders(&app_config.priority_folders, &[]);
     let state_path = user_home.join(".local/state/khoai-fish/state.json");
     let scan_containers = || -> platform::Result<Vec<std::path::PathBuf>> {
         let mut paths = scan_desktop(&desktop)?;
@@ -97,15 +116,85 @@ fn run() -> platform::Result<()> {
     };
     world.set_containers(scan_containers()?);
     world.restore_state(&state_path)?;
-    let active_frame = Duration::from_secs_f64((1. / world.config.fps as f64).max(0.05));
+    let (config_tx, config_rx) = mpsc::channel();
+    let mut config_watcher = notify::recommended_watcher(move |event| {
+        let _ = config_tx.send(event);
+    })?;
+    config_watcher.watch(
+        config_path.parent().ok_or("Invalid config path")?,
+        RecursiveMode::NonRecursive,
+    )?;
+    let mut active_frame = Duration::from_secs_f64(1. / world.config.fps as f64);
     let idle_frame = Duration::from_millis(500);
     let mut previous = Instant::now();
     let mut active = None;
     let mut dirty = false;
     let mut last_scan = previous;
     let mut last_state_save = previous;
+    let mut last_activity = previous;
     while !stop.load(Ordering::Relaxed) {
         let start = Instant::now();
+        let mut changed_config = false;
+        while let Ok(event) = config_rx.try_recv() {
+            if let Ok(event) = event {
+                changed_config |= event.paths.iter().any(|path| path == &config_path);
+            }
+        }
+        if changed_config {
+            match config::load_or_create(&config_path) {
+                Ok(next) => {
+                    if next.desktop_path != app_config.desktop_path {
+                        eprintln!("khoai-fish: desktop path changes require a restart");
+                    } else {
+                        let (runtime, species, counts) = next.runtime();
+                        let replacement = if next.species != app_config.species {
+                            World::new_with_counts(
+                                runtime,
+                                species,
+                                &counts,
+                                desktop.clone(),
+                                overlay.bounds(),
+                            )
+                            .map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match replacement {
+                            Ok(replacement) => {
+                                if let Some(mut replacement) = replacement {
+                                    replacement.set_virtual_home(home.clone());
+                                    replacement.set_home_directory(user_home.clone());
+                                    replacement.set_containers(scan_containers()?);
+                                    world = replacement;
+                                }
+                                world.config.fps = next.fps;
+                                world.config.cursor_flee_radius = next.cursor_flee_radius;
+                                world.config.base_dive_probability = next.base_dive_probability;
+                                world.enable_feeding = next.enable_feeding;
+                                world.enable_bubbles = next.enable_bubbles;
+                                world.enable_resize_ejection = next.enable_resize_ejection;
+                                if !next.enable_feeding {
+                                    world.food.clear();
+                                    world.feeding_mode = false;
+                                }
+                                if !next.enable_bubbles {
+                                    world.bubbles.clear();
+                                }
+                                let mut bookmarks = preferred.bookmarks.clone();
+                                bookmarks.extend(next.priority_folders.iter().cloned());
+                                world.set_preferred_folders(&bookmarks, &preferred.starred);
+                                world.set_containers(scan_containers()?);
+                                overlay.set_allowed_app_classes(&next.allowed_app_classes);
+                                active_frame = Duration::from_secs_f64(1. / next.fps as f64);
+                                app_config = next;
+                            }
+                            Err(error) => eprintln!("khoai-fish: config reload failed: {error}"),
+                        }
+                    }
+                }
+                Err(error) => eprintln!("khoai-fish: config reload failed: {error}"),
+            }
+        }
         let elapsed = start.duration_since(previous).as_secs_f32();
         previous = start;
         world.advance_feeding(elapsed);
@@ -132,7 +221,9 @@ fn run() -> platform::Result<()> {
         if let Some(next) = preferred_poller.poll(&user_home) {
             if next != preferred {
                 preferred = next;
-                world.set_preferred_folders(&preferred.bookmarks, &preferred.starred);
+                let mut bookmarks = preferred.bookmarks.clone();
+                bookmarks.extend(app_config.priority_folders.iter().cloned());
+                world.set_preferred_folders(&bookmarks, &preferred.starred);
                 world.set_containers(scan_containers()?);
                 overlay.invalidate_inventory();
             }
@@ -171,7 +262,10 @@ fn run() -> platform::Result<()> {
             last_state_save = Instant::now();
         }
         overlay.render(&world)?;
-        let frame = if overlay.has_visible_sprites() || world.needs_active_frame() {
+        if overlay.has_visible_sprites() || world.needs_active_frame() {
+            last_activity = start;
+        }
+        let frame = if last_activity.elapsed().as_secs_f32() < app_config.idle_sleep_secs {
             active_frame
         } else {
             idle_frame

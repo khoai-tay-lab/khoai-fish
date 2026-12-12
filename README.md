@@ -10,6 +10,7 @@ cargo check
 cargo test
 cargo build --release
 ./target/release/khoai-fish
+./target/release/khoai-fish-ui
 ```
 
 Requires an X11 session with SHAPE, XInput2, an EWMH window manager, and an
@@ -20,13 +21,23 @@ created: X11 cannot enumerate native Wayland app windows, so an empty X11 window
 list cannot safely be treated as exposed wallpaper. Use a full X11/Xorg desktop
 session. Supporting Wayland requires a compositor-specific integration; changing
 DISPLAY or forcing only this app through XWayland does not solve occlusion.
-Defaults are embedded in the executable; to use edited assets explicitly:
+The daemon and UI share `~/.config/khoai-fish/config.json` on Linux or
+`%APPDATA%\khoai-fish\config.json` on Windows. The first launch creates the
+file with the default 12 species and settings. The UI has live species previews,
+English and Vietnamese labels, app window modes, priority folders, effects,
+autostart, and a link to the latest release. Save & Apply writes the file
+atomically; a running Linux aquarium reloads it automatically. The daemon keeps
+the GUI code out of its process. Run the UI from the same directory as the
+daemon binary if you want to enable autostart.
+
+The `--config` option selects another shared config file. `--species` still
+accepts a legacy species asset for a session:
 
 ```sh
-./target/release/khoai-fish --config assets/config.json --species assets/species.json
+./target/release/khoai-fish --species assets/species.json
 ```
 
-The default is 75 fish, capped at 20 active FPS. Configuration accepts 50-100 fish and 1-120 FPS.
+The default is 75 fish at 30 FPS. Configuration accepts 1-1000 fish and 1-120 FPS.
 Species IDs must be unique. Each species has a right-facing Unicode `sprite`,
 optional `extra_rows`, per-glyph `roles`, a `behavior` archetype, and a
 `visual_scale`. The renderer waves and tilts glyph positions while keeping each
