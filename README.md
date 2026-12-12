@@ -1,191 +1,208 @@
-# khoai-fish
+<div align="center">
 
-A Rust 2021 aquarium overlay for Linux X11. The simulation is independent
-of the desktop backend; Windows has an explicit, nonfunctional porting stub.
+<pre align="center">
++----------------------------+
+|         khoai-fish         |
++----------------------------+
+</pre>
 
-## Build and run
+<p><strong>An ultra-lightweight desktop aquarium overlay and folder ecosystem for Linux and Windows.</strong></p>
+
+<p>
+  <a href="https://github.com/khoai-tay-lab/khoai-fish/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/khoai-tay-lab/khoai-fish?style=flat-square"></a>
+  <img alt="Language: Rust" src="https://img.shields.io/badge/language-Rust-b7410e?style=flat-square">
+  <a href="https://github.com/khoai-tay-lab/khoai-fish/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/khoai-tay-lab/khoai-fish?style=flat-square"></a>
+  <img alt="Platform: Linux X11 | Windows" src="https://img.shields.io/badge/platform-Linux%20X11%20%7C%20Windows-305a78?style=flat-square">
+</p>
+
+<p>
+  <a href="#features">Features</a> &middot;
+  <a href="#installation">Installation</a> &middot;
+  <a href="#configuration--ui">Configuration &amp; UI</a> &middot;
+  <a href="#cli--build-from-source">CLI &amp; Build from Source</a> &middot;
+  <a href="#architecture--behavior">Architecture &amp; Behavior</a>
+</p>
+
+</div>
+
+> **Platform status:** The aquarium runs on Linux X11. The Windows binaries and bilingual configuration app build, but the Windows overlay backend is still a nonfunctional stub. The `--update` CLI option is not implemented; reinstall the latest release files to update. The UI's update button opens the release page.
+
+## Features
+
+| Area | What it does |
+| --- | --- |
+| Desktop aquarium | Animates fish on exposed wallpaper and in supported folder windows without intercepting mouse input. |
+| Folder ecosystem | Tracks files and folders through depth four; fish dive, ascend, sleep in closed containers, and react to file opens. |
+| Species | Ships 12 species with five archetypes, local-hour schedules, Unicode sprites, directional heads, and per-part RGBA colors. |
+| Configuration | Shares one JSON file between the daemon and separate `khoai-fish-ui` app. Linux hot-reloads saved changes. |
+| Configuration app | Provides a live preview, window-class modes, priority folders, effects, autostart, and instant English/Vietnamese switching. |
+
+Defaults: 75 fish at 30 FPS. Supported ranges: 1–1,000 fish and 1–120 FPS.
+
+## Installation
+
+### Prebuilt release files
+
+Download the x86-64 files from [GitHub Releases](https://github.com/khoai-tay-lab/khoai-fish/releases). A release must be published before the `latest/download` links work.
+
+| Platform | Aquarium binary | Configuration app |
+| --- | --- | --- |
+| Linux X11 | [`khoai-fish-linux-x86_64`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64) | [`khoai-fish-ui-linux-x86_64`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-linux-x86_64) |
+| Windows | [`khoai-fish-windows-x86_64.exe`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-windows-x86_64.exe) | [`khoai-fish-ui-windows-x86_64.exe`](https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-windows-x86_64.exe) |
+
+### Linux X11
+
+Install both binaries into `~/.local/bin` with one command:
 
 ```sh
-cargo check
+mkdir -p "$HOME/.local/bin" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-linux-x86_64 -o "$HOME/.local/bin/khoai-fish" && curl -fsSL https://github.com/khoai-tay-lab/khoai-fish/releases/latest/download/khoai-fish-ui-linux-x86_64 -o "$HOME/.local/bin/khoai-fish-ui" && chmod +x "$HOME/.local/bin/khoai-fish" "$HOME/.local/bin/khoai-fish-ui"
+```
+
+Launch the configurator with `~/.local/bin/khoai-fish-ui`. To enable background autostart, turn on **Start with session** under **System & Update**, then select **Save & Apply**. The app installs and enables a `systemd --user` service for the sibling `khoai-fish` binary. For a foreground run, start `~/.local/bin/khoai-fish`. Add `~/.local/bin` to `PATH` if desired.
+
+A **full X11/Xorg session** is required, with X11 SHAPE, XInput2, an EWMH window manager, an existing Desktop directory, and a compositor for ARGB transparency. Wayland and XWayland sessions are rejected: X11 cannot enumerate native Wayland windows to clip the overlay safely. Changing `DISPLAY` or running only this app through XWayland does not solve that limit.
+
+The Desktop path comes from `xdg-user-dir DESKTOP` when available, with `~/Desktop` as the fallback. The configured path must exist.
+
+Run the install command again to replace both binaries with the latest release. `khoai-fish --update` is not available.
+
+### Windows
+
+Download both Windows files from the table into the same directory, then rename them to `khoai-fish.exe` and `khoai-fish-ui.exe`. The sibling names are required by the UI's Startup toggle. Run `khoai-fish-ui.exe` to edit settings; its **EN / VI** switch changes language immediately. **Save & Apply** writes the Windows configuration file. **Start with session** creates or removes a command file in the Windows Startup folder.
+
+The Windows aquarium renderer, Explorer window tracker, and file watcher are not implemented. The daemon exits with an error instead of displaying fish, even when Startup is enabled. To update the app, replace the downloaded files. The UI update button opens the release page; `--update` does not perform an update.
+
+## Configuration & UI
+
+### Visual configuration
+
+The separate `khoai-fish-ui` app keeps GUI dependencies out of the running daemon. Keep it beside the daemon binary when enabling autostart.
+
+| Tab | Controls |
+| --- | --- |
+| Aquarium & Species | Swimming preview; name, count, size, speed, archetype, active hours, head/body/tail glyphs, and RGBA colors. |
+| Apps & Folders | Detected and custom window classes, `FullWindow` or `TitlebarOnly` mode, and priority folders selected with a native dialog. |
+| Effects | FPS, idle delay, feeding, bubbles, resize ejection, cursor radius, and dive probability. |
+| System & Update | Desktop path, session autostart, and a link to the latest release. |
+
+**VI / EN** switches the app language immediately. **Save & Apply** validates settings and atomically replaces the shared JSON file. The Linux daemon watches it with `notify`; species changes rebuild the population, while other settings apply without moving fish. Changing the Desktop path requires restarting the daemon. The UI always saves to the default location, even when the daemon uses a custom `--config` path.
+
+### Direct JSON editing
+
+The file is created with 12 default species and settings on first launch:
+
+| Platform | Path |
+| --- | --- |
+| Linux | `~/.config/khoai-fish/config.json` |
+| Windows | `%APPDATA%\khoai-fish\config.json` |
+
+Edit and save this file directly to hot-reload a running **Linux** aquarium. Invalid reloads are reported to stderr and leave the current aquarium running. Top-level fields include `language` (`vi` or `en`), `fps`, `idle_sleep_secs`, `enable_feeding`, `enable_bubbles`, `enable_resize_ejection`, `species`, `allowed_app_classes`, `priority_folders`, `autostart`, `desktop_path`, `cursor_flee_radius`, and `base_dive_probability`.
+
+Each species sets `name`, `count`, `archetype`, `scale`, `speed`, an `active_hours` pair, head/body/tail glyph strings, and RGBA head/body/tail/accent colors. Hours use local time: start inclusive, end exclusive, equal hours active all day, and overnight ranges supported. Scale is 0.5–2.0; speed is multiplied by 25 for screen pixels per second. The combined sprite is limited to 12 characters. Optional `extra_rows` and `flare_sprite` preserve legacy sprite detail. At least one species must use an archetype other than `PatrolPredator`. `allowed_app_classes` selects `FullWindow` or `TitlebarOnly` by class; `priority_folders` adds weighted destinations beside detected bookmarks and starred folders.
+
+### Behavior archetypes
+
+| Archetype | Motion profile |
+| --- | --- |
+| `Schooling` | Strong cohesion and alignment, quick turns, strong cursor response. |
+| `GracefulCruiser` | Gentle turns and light flocking; favors preferred folders. |
+| `Territorial` | Holds a personal zone, avoids flocking, briefly flares near intruders. |
+| `BottomDweller` | Stays near the bottom with modest flocking. |
+| `PatrolPredator` | Weak flocking, occasional forward dashes; nearby prey move away. |
+
+Glyphs stay upright while their positions tilt and undulate. The renderer selects left/right and pitched head glyphs from the fish's heading and mirrors directional tail glyphs, including Braille patterns. The UI preview uses the same heading and wave calculations.
+
+## CLI & Build from Source
+
+### Daemon options
+
+```text
+khoai-fish [--config PATH] [--species PATH] [--debug-windows]
+```
+
+| Option | Behavior |
+| --- | --- |
+| `--config PATH` | Load and watch an alternate shared config file on Linux. |
+| `--species PATH` | Load a legacy species JSON asset for this session; it does not overwrite the shared config. |
+| `--debug-windows` | Log changing X11 window diagnostics to stderr. |
+| `--help` | Show usage. |
+| `--update` | Not implemented. Reinstall the latest release files instead. |
+
+Example:
+
+```sh
+khoai-fish --debug-windows 2> /tmp/khoai-fish-windows.log
+```
+
+The diagnostic log includes window and frame IDs, stacking order, escaped `WM_CLASS` and titles, bounds, classification, visibility, hidden state, and workspace. It prints an initial snapshot and subsequent changes. `Desktop`, `AllowedFileManager`, and `Occluder` identify roles; `included=false` explains omissions. The overlay's own window ID is excluded. Titles are logged only with this flag. Stop a foreground aquarium with Ctrl-C or `SIGTERM`.
+
+### Build on Linux
+
+Install Rust and the X11/GTK development packages. On Debian or Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y libx11-dev libxrender-dev libxfixes-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 cargo test
-cargo build --release
-./target/release/khoai-fish
-./target/release/khoai-fish-ui
+cargo build --release --bins
 ```
 
-Requires an X11 session with SHAPE, XInput2, an EWMH window manager, and an
-existing Desktop directory. The default Desktop location comes from
-`xdg-user-dir DESKTOP`, with `~/Desktop` as a fallback. ARGB transparency requires a running X11
-compositing manager. Wayland/XWayland sessions are rejected before an overlay is
-created: X11 cannot enumerate native Wayland app windows, so an empty X11 window
-list cannot safely be treated as exposed wallpaper. Use a full X11/Xorg desktop
-session. Supporting Wayland requires a compositor-specific integration; changing
-DISPLAY or forcing only this app through XWayland does not solve occlusion.
-The daemon and UI share `~/.config/khoai-fish/config.json` on Linux or
-`%APPDATA%\khoai-fish\config.json` on Windows. The first launch creates the
-file with the default 12 species and settings. The UI has live species previews,
-English and Vietnamese labels, app window modes, priority folders, effects,
-autostart, and a link to the latest release. Save & Apply writes the file
-atomically; a running Linux aquarium reloads it automatically. The daemon keeps
-the GUI code out of its process. Run the UI from the same directory as the
-daemon binary if you want to enable autostart.
-
-The `--config` option selects another shared config file. `--species` still
-accepts a legacy species asset for a session:
+Outputs are `target/release/khoai-fish` and `target/release/khoai-fish-ui`. Regular unit tests do not open an overlay. To cross-compile Windows binaries from Linux:
 
 ```sh
-./target/release/khoai-fish --species assets/species.json
+sudo apt-get install -y mingw-w64
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --bins --target x86_64-pc-windows-gnu
 ```
 
-The default is 75 fish at 30 FPS. Configuration accepts 1-1000 fish and 1-120 FPS.
-Species IDs must be unique. Each species has a right-facing Unicode `sprite`,
-optional `extra_rows`, per-glyph `roles`, a `behavior` archetype, and a
-`visual_scale`. The renderer waves and tilts glyph positions while keeping each
-glyph upright. Add species records to expand the aquarium. Speeds are
-scaled by 25 to screen pixels per second. Stop with Ctrl-C or SIGTERM.
+Outputs are in `target/x86_64-pc-windows-gnu/release/`. On Windows, `cargo test` and `cargo build --release --bins` require Rust and a working C/C++ build toolchain. A successful Windows build does not imply a working Windows overlay.
 
-## Window diagnostics
-
-```sh
-./target/release/khoai-fish --debug-windows 2> /tmp/khoai-fish-windows.log
-```
-
-The flag logs detected window IDs, frame IDs, stacking order, escaped WM_CLASS
-and title, screen bounds, classification, visibility, hidden state, and workspace.
-It prints a snapshot at startup and logs entries again only when they change.
-`Desktop`, `AllowedFileManager`, and `Occluder` identify each window's role;
-`included=false` explains windows omitted from the visible scene. The overlay's
-own excluded ID is logged in the snapshot header. Titles are included only when
-this flag is enabled. The log is useful when reproducing issues on another WM.
-
-Known EWMH clients are resolved directly through their parent chain even if the
-WM frame has its own WM_CLASS. Glyph drawing uses per-character geometric clip
-rectangles on a dedicated drawing GC; clearing and copying use a separate GC
-with GXcopy and all planes enabled. Occlusion does not depend on the final
-defensive zero-alpha pass.
-
-## Behavior
-
-- A fixed population retains its IDs. Container membership is saved across
-  restarts without writing fish positions each frame.
-- Local system hours determine activity, including overnight schedules. Start
-  is inclusive and end exclusive; equal hours mean active all day.
-- Files and directories are tracked to depth four below the Desktop and inside
-  visible Home entries. Top-level
-  portals use GIO icon-position metadata when present and an 84 by 84 hitbox;
-  missing positions fall back to a left-column grid. Open folder panes use a
-  deterministic grid for their children.
-- Fish choose a habitat goal every 300 seconds, with staggered first decisions.
-  Desktop fish usually stay during active hours and seek shelter off-hours.
-  Folder fish choose among staying, diving, and ascending using depth-scaled
-  weights. Crowded Home folders favor diving into visible children; the
-  15-second off-screen script uses the same three-way choice. A fish seeking a
-  child steers toward a visible portal and
-  retries on contact using `base_dive_probability * 0.5^depth` per second,
-  doubled outside active hours and capped at one.
-- Fish entering closed files or folders become dormant. Opening a folder wakes
-  all its residents inside its content pane. Closing or minimizing it makes
-  them dormant again, unless another visible window displays that same folder.
-- Open folders have top and left exit portals to their immediate parent. Fish
-  with an ascent goal steer toward them; residents of closed folders ascend one
-  level at a time and reappear at the parent portal. Container transitions have
-  a two-second cooldown.
-- File-open notifications or a unique active-window file-title match evacuate
-  every resident exactly one level to its parent with a burst velocity. If the
-  parent is closed, residents stay dormant there until it opens.
-- Overlapping open tanks transfer ownership to the closest containing window
-  center. Dragging windows moves their residents with them, preserving ownership
-  when tanks separate. Flocking and food seeking span connected window chains.
-  The Desktop does not connect otherwise separate windows.
-- Fish appear only on exposed Desktop wallpaper and inside supported file
-  manager panes. Desktop fish are clipped behind every visible application;
-  folder fish are clipped to their pane and behind higher windows in the stack.
-- Two left-clicks within 400 ms and 16 pixels on exposed aquarium background
-  launch five food pellets. Further clicks launch one pellet each until 1.8
-  seconds of inactivity. Desktop icon and other-app clicks cancel feeding.
-  The overlay input shape stays empty, so all clicks reach the underlying app.
-- Fish avoid the cursor, flock, chase and eat falling food, and bounce at screen
-  boundaries. Pellets remain in the clicked Desktop or folder window, move with
-  that window, and vanish at its floor, on close, or after 20 seconds. Fish
-  ignore food they cannot reach in time and spread toward less crowded pellets.
-  Food is capped at 256 pellets.
-
-## Desktop integration limits
-
-Folder pools require a normal window with a matching WM_CLASS: Thunar,
-Nautilus (including org.gnome.Nautilus), Dolphin, Nemo, PCManFM, or Caja.
-Matching is case-insensitive. Only directory paths under the configured Desktop
-are eligible; a "Desktop" title resolves to the root Desktop path. Ambiguous
-basename titles are ignored. Editors and other applications remain occluders,
-even if their title matches a folder. Desktop-type surfaces remain the depth-zero
-base tank. Missing window types default to NORMAL. Hidden, minimized, and other-workspace
-windows are excluded.
-
-The tracker samples EWMH stacking and geometry each frame, including frame
-extents for occlusion. Folder panes begin 36 pixels below the client top edge.
-This is a fixed inset, not widget-level inspection of each file manager's UI.
-The same rectangle subtraction clips entire glyphs and food,
-including partially covered sprites. Root-tree children supply stacking when EWMH lists are empty and add unlisted
-panels/popups otherwise. Reparented clients are resolved through their frames;
-both client and frame coordinates are translated to the root. Frame extents and
-actual frame bounds cover titlebars and borders. A final zero-alpha pass clears
-all pixels outside the union of exposed aquarium regions before presentation.
-
-The app batches `gio info -a "metadata::*"` requests for top-level Desktop
-items every two seconds on a background thread. It reads
-`metadata::desktop-icon-position`, `metadata::nautilus-icon-position`, and
-`metadata::nemo-icon-position` when they contain `x,y` coordinates. Some desktop
-icon managers do not publish positions through GIO; those items use the fallback
-grid at `(48, 48 + index * 100)`. Open folder panes use a separate grid because
-X11 does not expose file-view icon positions. Grid placement changes with the
-pane bounds or child list. The inventory
-reports an error above 10,000 nodes; symlink directories are not traversed.
-The Desktop is depth zero, its direct children depth one, and nodes beyond depth
-four are excluded. Filesystem inventory changes are coalesced for one second.
-File manager item hitboxes use a synthetic grid because X11 does not expose
-positions of icons drawn inside GTK file views. Feeding hit tests exclude those
-known hitboxes; actual icon positions can differ. Clicks always pass through.
-
-`notify` watches individual directories through depth three, detecting children
-through depth four. Watch registrations follow new and renamed directories. A separate nonblocking inotify
-subscription handles `IN_OPEN`, which notify 6 does not subscribe to. Any process
-opening a file can evacuate its fish, including indexers; Linux does not identify
-an open as a human action. Fish never modify the files they inhabit. Raw click
-positions use the latest pointer sample, so very fast movement can shift a food
-drop by one frame. The overlay window stays above clients, but its input shape
-is always empty and pixels over occluding applications remain transparent. It
-uses the X11 root rectangle as its screen boundary.
-
-## Structure and resource targets
-
-`src/core` owns species, circadian rules, boids, food, and container ownership.
-`src/platform` defines renderer, window tracker, and watcher traits. Linux uses
-one 32-bit ARGB override-redirect window and a transparent color buffer. XRender
-confirms the visual's alpha channel and batches cached glyph masks by color.
-Each frame clears and copies only dirty sprite rectangles.
-The input shape remains empty; the ARGB window never uses a bounding shape.
-Servers without an ARGB visual use the one-bit XShape rendering fallback. Windows implements the same traits with explicit TODO errors.
-
-The release profile optimizes for size and uses LTO, one codegen unit, and
-stripping. Dormant fish skip movement and rendering; the frame loop sleeps
-between updates. The <20 MB RAM and <1.5% CPU figures are targets, not portable
-guarantees: X server resources, desktop size, directory count, and hardware
-matter. Measure the release executable on the intended desktop, including X
-server/compositor costs if those are part of the budget.
-
-Tests cover depth decay, overnight schedules, persistent identities, screen
-containment, overlapping-window ownership and splitting, feeding, evacuation,
-portal entry rolls, folder wake/sleep cycles, one-level file evacuation, bounded
-filesystem scanning, rename watcher refresh, and actual Linux `IN_OPEN` delivery. Live visual behavior requires a desktop
-session; the regular tests do not open an overlay.
-
-Before the ARGB renderer change, a local eight-second X11 smoke run with 75 fish and an empty test Desktop
-completed cleanly on SIGTERM: 3,032 KB peak process RSS and 0.03 seconds total
-CPU time (about 0.4% of one core). This short sample excludes X server/compositor
-usage and is not a guarantee for other desktops or large filesystem trees.
-
-To run the display-dependent ARGB pixel-clearing regression test:
+The ignored pixel-clearing tests require a composited X11 session:
 
 ```sh
 cargo test platform::linux::tests -- --ignored --test-threads=1
 ```
+
+## Architecture & Behavior
+
+### Components and rendering
+
+| Component | Responsibility |
+| --- | --- |
+| `src/core` | Species, circadian rules, flocking, food, folder ownership, shared configuration. |
+| `src/platform` | Renderer, window tracker, and watcher traits; Linux X11 implementation and Windows stubs. |
+| `src/bin/khoai-fish-ui.rs` | Separate `eframe`/`egui` GUI with `rfd` folder selection. |
+| `src/main.rs` | Linux event loop, file watching, config reload, simulation steps, and state saves. |
+
+Linux uses one 32-bit ARGB override-redirect window. XRender confirms alpha support and batches cached glyph masks by color. Each frame clears and copies only dirty sprite rectangles. Per-character geometric clip regions use a dedicated drawing GC; another GC clears and copies with `GXcopy` and all planes enabled. A final zero-alpha pass clears pixels outside exposed aquarium regions. The input shape is always empty; ARGB windows never use a bounding shape. Servers without an ARGB visual use a one-bit XShape fallback.
+
+The tracker samples EWMH stacking and geometry, including frame extents, and resolves listed clients through their parent chain even if the frame has its own `WM_CLASS`. Root-tree children supply stacking when EWMH lists are empty and add unlisted panels or popups. Client and frame coordinates are translated to the root. Hidden, minimized, and other-workspace windows are excluded; an unset window type counts as `NORMAL`. Occlusion clips partially covered glyphs and food.
+
+Folder pools use normal windows from Thunar, Nautilus (`org.gnome.Nautilus` included), Dolphin, Nemo, PCManFM, or Caja; class matching is case-insensitive. Eligible titles resolve to unambiguous directories under the configured Desktop; an ambiguous basename is ignored, while a `Desktop` title resolves to the root. Other applications occlude the Desktop unless explicitly allowed by class. Folder panes start 36 pixels below the client top edge, a fixed estimate rather than widget-level inspection. The overlay stays above clients but is transparent over occluding regions and uses the X11 root rectangle as its screen boundary.
+
+### Folder ecosystem and state
+
+- The Desktop is depth zero. Files and directories are tracked through depth four below it and inside visible Home entries. Symlink directories are not traversed. Inventory is capped at 10,000 nodes; changes are coalesced for one second.
+- Top-level portals use `metadata::desktop-icon-position`, `metadata::nautilus-icon-position`, or `metadata::nemo-icon-position` if GIO provides coordinates. A background thread batches `gio info -a "metadata::*"` every two seconds. Otherwise portals use an 84-by-84 hitbox and a grid at `(48, 48 + index * 100)`. Open panes use a separate synthetic grid that tracks pane bounds and child lists.
+- Fish choose among staying, diving, and ascending every 300 seconds, with staggered first decisions. Desktop fish favor wallpaper during active hours and shelter outside them. Crowded Home folders favor children. A 15-second off-screen script uses the same choices.
+- A fish seeking a child steers toward a visible portal. Contact retries use `base_dive_probability * 0.5^depth` per second, doubled outside active hours and capped at one. Open folders have top and left exit portals to their immediate parent. Transitions have a two-second cooldown.
+- Fish in closed files or folders become dormant. Opening a folder wakes residents inside its pane; closing or minimizing makes them dormant unless another visible window shows the same folder. Closed-folder residents ascend one level at a time and reappear at a parent portal.
+- A file-open notification or unique active-window file-title match evacuates residents exactly one level with a burst velocity. If the parent is closed, they stay dormant. Fish never modify the files they inhabit.
+- Overlapping open tanks transfer fish to the closest containing window center. Dragging moves residents, and ownership persists when tanks split. Flocking and food seeking span connected window chains; the Desktop does not connect otherwise separate windows.
+- Population IDs and container membership are saved at `~/.local/state/khoai-fish/state.json` on Linux. Positions are not written each frame. The daemon saves changed membership and saves on shutdown.
+
+`notify` watches directories through depth three and detects children through depth four; registrations follow new and renamed directories. A separate nonblocking inotify subscription detects `IN_OPEN` because `notify` 6 does not subscribe to it. Indexers and other processes can trigger evacuation; the event does not prove a human opened the file.
+
+### Feeding and interaction
+
+Two left-clicks within 400 ms and 16 pixels on exposed aquarium background launch five pellets. Further clicks launch one pellet until 1.8 seconds of inactivity. Desktop-icon and non-aquarium app clicks cancel feeding. Clicks pass through the overlay. Hit tests exclude known file-manager item hitboxes, but their synthetic grid may differ from actual GTK icon positions. Rapid pointer movement can shift a food drop by one frame because clicks use the latest pointer sample.
+
+Fish avoid the cursor, flock, chase food, and bounce at boundaries. Pellets remain in the clicked Desktop or folder pool, move with its window, and disappear at the floor, on close, or after 20 seconds. Fish ignore unreachable food and spread toward less crowded pellets. The food limit is 256 pellets.
+
+### Resource targets and tests
+
+The release profile uses size-oriented optimization, LTO, one codegen unit, and stripping. Dormant fish skip movement and drawing; the loop sleeps between updates. Less than 20 MB process RAM and 1.5% CPU are **targets**, not guarantees. X server resources, compositor cost, desktop size, folder count, and hardware affect results.
+
+A historical eight-second Linux X11 smoke run with 75 fish and an empty test Desktop ended cleanly on `SIGTERM`: 3,032 KB peak process RSS and 0.03 seconds total CPU time, about 0.4% of one core. It predates the ARGB renderer change and excludes X server and compositor usage. Measure the current release build for representative figures.
+
+Regular tests cover depth decay, overnight schedules, persistent IDs, containment, overlapping-window ownership, feeding, evacuation, portal entry rolls, folder wake/sleep cycles, bounded scanning, rename watcher refresh, and Linux `IN_OPEN` delivery. Live appearance and pixel-clearing tests require X11.
