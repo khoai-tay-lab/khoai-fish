@@ -301,9 +301,218 @@ fn run_daemon(args: &[String]) -> platform::Result<()> {
     Ok(())
 }
 #[cfg(target_os = "windows")]
-fn run_daemon(_args: &[String]) -> platform::Result<()> {
-    let _pid_guard = khoai_fish::core::daemon::PidGuard::acquire()?;
-    platform::windows::WindowsOverlay::new().map(|_| ())
+fn run_daemon(args: &[String]) -> platform::Result<()> {
+    use khoai_fish::{
+        core::{
+            circadian,
+            config::{self, SpeciesConfig},
+            daemon,
+            types::Species,
+            world::World,
+        },
+        platform::{
+            windows::{desktop_icon_positions, scan_desktop, WindowsOverlay, WindowsWatcher},
+            FileWatcher, OverlayRenderer, WindowTracker,
+        },
+    };
+    use notify::{RecursiveMode, Watcher};
+    use std::{
+        path::PathBuf,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let mut config_path = config::config_path()?;
+    let mut species_path = None;
+    let mut debug_windows = false;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--debug-windows" {
+            debug_windows = true;
+            i += 1;
+            continue;
+        }
+        let path = args.get(i + 1).ok_or("Expected a path after option")?;
+        match args[i].as_str() {
+            "--config" => config_path = path.into(),
+            "--species" => species_path = Some(path.clone()),
+            _ => return Err("Unknown option; use --help".into()),
+        }
+        i += 2;
+    }
+    if config_path.is_relative() {
+        config_path = std::env::current_dir()?.join(config_path);
+    }
+    let _pid_guard = daemon::PidGuard::acquire()?;
+    let mut app_config = config::load_or_create(&config_path)?;
+    if let Some(path) = species_path {
+        let species: Vec<Species> = serde_json::from_slice(&std::fs::read(path)?)?;
+        if species.is_empty() {
+            return Err("No species defined".into());
+        }
+        app_config.species = species.iter().map(SpeciesConfig::from).collect();
+        for (index, item) in app_config.species.iter_mut().enumerate() {
+            item.count = 75 / species.len() + usize::from(index < 75 % species.len());
+        }
+    }
+    let user_home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or("USERPROFILE is not set")?;
+    let configured = PathBuf::from(&app_config.desktop_path);
+    let desktop_path = if app_config.desktop_path == "~" {
+        user_home.clone()
+    } else if let Some(relative) = app_config
+        .desktop_path
+        .strip_prefix("~/")
+        .or_else(|| app_config.desktop_path.strip_prefix("~\\"))
+    {
+        user_home.join(relative)
+    } else if configured.is_relative() {
+        user_home.join(configured)
+    } else {
+        configured
+    };
+    let desktop = desktop_path.canonicalize()?;
+    if !desktop.is_dir() {
+        return Err("desktop_path must be a directory".into());
+    }
+    let mut overlay = WindowsOverlay::new()?;
+    overlay.set_debug_windows(debug_windows);
+    overlay.set_allowed_app_classes(&app_config.allowed_app_classes);
+    overlay.set_paused(app_config.paused);
+    let (runtime, species, counts) = app_config.runtime();
+    let mut world =
+        World::new_with_counts(runtime, species, &counts, desktop.clone(), overlay.bounds())?;
+    world.enable_feeding = app_config.enable_feeding;
+    world.enable_bubbles = app_config.enable_bubbles;
+    world.enable_resize_ejection = app_config.enable_resize_ejection;
+    world.set_home_directory(user_home);
+    world.set_preferred_folders(&app_config.priority_folders, &[]);
+    world.set_containers(scan_desktop(&desktop)?);
+    let state_path = daemon::state_path()?;
+    world.restore_state(&state_path)?;
+    let mut watcher = WindowsWatcher::new(&desktop)?;
+    let (config_tx, config_rx) = mpsc::channel();
+    let mut config_watcher = notify::recommended_watcher(move |event| {
+        let _ = config_tx.send(event);
+    })?;
+    config_watcher.watch(
+        config_path.parent().ok_or("Invalid config path")?,
+        RecursiveMode::NonRecursive,
+    )?;
+    let config_filename = config_path
+        .file_name()
+        .ok_or("Invalid config path")?
+        .to_os_string();
+    let mut previous = Instant::now();
+    let mut last_scan = previous;
+    let mut last_windows = previous - Duration::from_secs(1);
+    let mut last_icons = previous - Duration::from_secs(10);
+    let mut last_state_save = previous;
+    let mut dirty = false;
+    loop {
+        let start = Instant::now();
+        let mut config_changed = false;
+        while let Ok(event) = config_rx.try_recv() {
+            if let Ok(event) = event {
+                config_changed |= event
+                    .paths
+                    .iter()
+                    .any(|path| path.file_name() == Some(config_filename.as_os_str()));
+            }
+        }
+        if config_changed {
+            match config::load_or_create(&config_path) {
+                Ok(next) if next.desktop_path == app_config.desktop_path => {
+                    if next.species != app_config.species {
+                        let (runtime, species, counts) = next.runtime();
+                        let mut replacement = World::new_with_counts(
+                            runtime,
+                            species,
+                            &counts,
+                            desktop.clone(),
+                            overlay.bounds(),
+                        )?;
+                        replacement.set_home_directory(
+                            std::env::var_os("USERPROFILE")
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| desktop.clone()),
+                        );
+                        replacement.set_containers(scan_desktop(&desktop)?);
+                        world = replacement;
+                    }
+                    world.config.fps = next.fps;
+                    world.config.cursor_flee_radius = next.cursor_flee_radius;
+                    world.config.base_dive_probability = next.base_dive_probability;
+                    world.enable_feeding = next.enable_feeding;
+                    world.enable_bubbles = next.enable_bubbles;
+                    world.enable_resize_ejection = next.enable_resize_ejection;
+                    if !next.enable_feeding {
+                        world.food.clear();
+                        world.feeding_mode = false;
+                    }
+                    if !next.enable_bubbles {
+                        world.bubbles.clear();
+                    }
+                    world.set_preferred_folders(&next.priority_folders, &[]);
+                    overlay.set_allowed_app_classes(&next.allowed_app_classes);
+                    overlay.set_paused(next.paused);
+                    app_config = next;
+                }
+                Ok(_) => eprintln!("khoai-fish: desktop path changes require a restart"),
+                Err(error) => eprintln!("khoai-fish: config reload failed: {error}"),
+            }
+        }
+        let elapsed = start.duration_since(previous).as_secs_f32();
+        previous = start;
+        let input = overlay.input()?;
+        if input.quit {
+            break;
+        }
+        if app_config.paused {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        world.advance_feeding(elapsed);
+        dirty |= !watcher.events()?.is_empty();
+        if dirty && last_scan.elapsed() >= Duration::from_secs(1) {
+            world.set_containers(scan_desktop(&desktop)?);
+            dirty = false;
+            last_scan = start;
+        }
+        if last_icons.elapsed() >= Duration::from_secs(10) {
+            world.set_desktop_icon_positions(desktop_icon_positions(&desktop, &world.containers));
+            last_icons = start;
+        }
+        if last_windows.elapsed() >= Duration::from_millis(150) {
+            let pools = overlay.windows(&desktop, &world.containers)?;
+            world.sync_pools(pools, overlay.bounds());
+            world.sync_visibility(overlay.stacking());
+            last_windows = start;
+        }
+        world.set_active_interaction(input.active_window_id, input.cursor);
+        for (x, y, time) in input.clicks {
+            world.handle_click(x, y, time);
+        }
+        let hour = circadian::current_local_hour();
+        let mut remaining = elapsed.min(0.5);
+        while remaining > 0.00001 {
+            let dt = remaining.min(0.1);
+            world.step(dt, hour, input.cursor);
+            remaining -= dt;
+        }
+        if last_state_save.elapsed() >= Duration::from_secs(60) {
+            world.save_state_if_changed(&state_path)?;
+            last_state_save = Instant::now();
+        }
+        overlay.render(&world)?;
+        let frame = Duration::from_secs_f64(1. / app_config.fps as f64);
+        if let Some(remaining) = frame.checked_sub(start.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+    }
+    world.save_state(&state_path)?;
+    Ok(())
 }
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn run_daemon(_args: &[String]) -> platform::Result<()> {
@@ -313,7 +522,7 @@ fn run_daemon(_args: &[String]) -> platform::Result<()> {
 fn run() -> platform::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: khoai-fish [--daemon [--config PATH] [--species PATH] [--debug-windows]]\nRun without arguments to open the configuration window. The daemon requires Linux X11.");
+        println!("Usage: khoai-fish [--daemon [--config PATH] [--species PATH] [--debug-windows]]\nRun without arguments to open the configuration window. Daemon mode supports Linux X11 and Windows.");
         return Ok(());
     }
     if args.is_empty() {

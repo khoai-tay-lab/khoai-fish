@@ -23,7 +23,7 @@
 
 </div>
 
-> **Platform status:** The aquarium runs on Linux X11. The unified Windows app builds and opens the bilingual configuration window, but the Windows overlay backend is still a nonfunctional stub. The `--update` CLI option is not implemented; reinstall the latest release file to update. The UI's update button opens the release page.
+> **Platform status:** The aquarium daemon supports Linux X11 and Windows. The `--update` CLI option is not implemented; reinstall the latest release file to update. The UI's update button opens the release page.
 
 ## Features
 
@@ -32,7 +32,7 @@
 | Desktop aquarium | Animates fish on exposed wallpaper and in supported folder windows without intercepting mouse input. |
 | Folder ecosystem | Tracks files and folders through depth four; fish dive, ascend, sleep in closed containers, and react to file opens. |
 | Species | Ships 12 species with five archetypes, local-hour schedules, Unicode sprites, directional heads, and per-part RGBA colors. |
-| Configuration | Shares one JSON file between the GUI and daemon modes of `khoai-fish`. Linux hot-reloads saved changes. |
+| Configuration | Shares one JSON file between the GUI and daemon modes of `khoai-fish`. Both platforms hot-reload saved changes. |
 | Configuration app | Provides a live preview, window-class modes, priority folders, effects, autostart, and instant English/Vietnamese switching. |
 
 Defaults: 75 fish at 30 FPS. Supported ranges: 1–1,000 fish and 1–120 FPS.
@@ -68,7 +68,7 @@ Run the install command again to replace the executable with the latest release.
 
 Download `khoai-fish-windows-x86_64.exe` and rename it to `khoai-fish.exe`. Double-click it to open the configuration window; its **EN / VI** switch changes language immediately. Confirm **Save & Apply (Reset)** to write the Windows configuration file. **Start with session** creates or removes `khoai-fish.bat` in the Windows Startup folder, which launches the same executable with `--daemon`.
 
-The Windows aquarium renderer, Explorer window tracker, and file watcher are not implemented. Daemon mode exits with an error instead of displaying fish, even when Startup is enabled. To update the app, replace the downloaded file. The UI update button opens the release page; `--update` does not perform an update.
+Windows daemon mode creates a topmost transparent overlay across the virtual screen. It tracks visible Explorer windows and desktop icons when accessible, and watches the Desktop and configuration file for changes. To update the app, replace the downloaded file. The UI update button opens the release page; `--update` does not perform an update.
 
 ## Configuration & UI
 
@@ -157,7 +157,7 @@ cargo test
 cargo build --release
 ```
 
-The output is `target\release\khoai-fish.exe`. A successful Windows build does not imply a working Windows overlay.
+The output is `target\release\khoai-fish.exe`.
 
 The ignored pixel-clearing tests require a composited X11 session:
 
@@ -172,9 +172,9 @@ cargo test platform::linux::tests -- --ignored --test-threads=1
 | Component | Responsibility |
 | --- | --- |
 | `src/core` | Species, circadian rules, flocking, food, folder ownership, shared configuration. |
-| `src/platform` | Renderer, window tracker, and watcher traits; Linux X11 implementation and Windows stubs. |
+| `src/platform` | Renderer, window tracker, and watcher traits with Linux X11 and Win32 implementations. |
 | `src/ui.rs` | `eframe`/`egui` GUI with `rfd` folder selection. |
-| `src/main.rs` | GUI/daemon dispatch, Linux event loop, file watching, config reload, simulation steps, and state saves. |
+| `src/main.rs` | GUI/daemon dispatch, platform event loops, file watching, config reload, simulation steps, and state saves. |
 
 Linux uses one 32-bit ARGB override-redirect window. XRender confirms alpha support and batches cached glyph masks by color. Each frame clears and copies only dirty sprite rectangles. Per-character geometric clip regions use a dedicated drawing GC; another GC clears and copies with `GXcopy` and all planes enabled. A final zero-alpha pass clears pixels outside exposed aquarium regions. The input shape is always empty; ARGB windows never use a bounding shape. Servers without an ARGB visual use a one-bit XShape fallback.
 

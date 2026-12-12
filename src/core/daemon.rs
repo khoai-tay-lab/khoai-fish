@@ -179,20 +179,38 @@ pub fn stop() -> io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
         };
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
+        let class: Vec<u16> = crate::platform::windows::OVERLAY_CLASS
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let ready = Instant::now() + Duration::from_secs(3);
+        loop {
+            unsafe {
+                let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+                if !hwnd.is_null() {
+                    let mut owner = 0;
+                    GetWindowThreadProcessId(hwnd, &mut owner);
+                    if owner == pid {
+                        if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        break;
+                    }
+                }
             }
-            let result = TerminateProcess(handle, 0);
-            CloseHandle(handle);
-            if result == 0 {
-                return Err(io::Error::last_os_error());
+            if running_pid()?.is_none() {
+                return Ok(());
             }
+            if Instant::now() >= ready {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "aquarium window is not ready",
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
     let deadline = Instant::now() + Duration::from_secs(8);
